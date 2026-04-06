@@ -1,0 +1,207 @@
+---
+title: "Querying Documents"
+description: "Load documents by identity, write LINQ queries, stream raw JSON, run compiled queries for performance, and execute multiple queries in a single database round-trip."
+---
+
+Marten provides multiple strategies for reading documents from PostgreSQL. All querying happens through `IQuerySession` (read-only) or `IDocumentSession` (read/write). The query surface ranges from simple identity lookups to full LINQ expressions, raw SQL, and batched queries.
+
+## Loading by identity
+
+The fastest way to retrieve a document is by its primary key using `LoadAsync<T>()`:
+
+```csharp
+await using var session = store.QuerySession();
+
+// Load a single document by Guid id
+var user = await session.LoadAsync<User>(userId);
+
+// Load multiple documents by id — returns a dictionary keyed by id
+var users = await session.LoadManyAsync<User>(id1, id2, id3);
+```
+
+`LoadAsync<T>()` returns `null` if no document with that identity exists.
+
+## LINQ querying
+
+Use `Query<T>()` to compose LINQ expressions that Marten translates into SQL against the `data` JSONB column:
+
+```csharp
+using var store = DocumentStore.For(opts =>
+{
+    opts.Connection("some connection string");
+});
+
+await using var session = store.QuerySession();
+
+var badIssues = await session.Query<Issue>()
+    .Where(x => x.Tags.Contains("bad"))
+    .ToListAsync();
+```
+
+### Where clauses
+
+Marten's LINQ provider supports a broad set of operators including string methods, collection methods, and nested property access:
+
+```csharp
+// String comparison
+var users = await session.Query<User>()
+    .Where(x => x.FirstName.StartsWith("J"))
+    .ToListAsync();
+
+// Nested property access
+var targets = await session.Query<Target>()
+    .Where(x => x.Inner.Color == Colors.Blue)
+    .ToListAsync();
+
+// Collection membership
+var issues = await session.Query<Issue>()
+    .Where(x => x.Tags.Contains("open"))
+    .ToListAsync();
+```
+
+### Ordering and pagination
+
+```csharp
+var pagedUsers = await session.Query<User>()
+    .Where(x => x.Internal == false)
+    .OrderBy(x => x.LastName)
+    .Skip(20)
+    .Take(10)
+    .ToListAsync();
+```
+
+### Projection with Select
+
+```csharp
+var names = await session.Query<User>()
+    .Where(x => x.Internal == false)
+    .OrderBy(x => x.UserName)
+    .Select(x => x.UserName)
+    .ToListAsync();
+```
+
+## Querying with last-modified metadata
+
+Documents can be filtered by when they were last modified using Marten extension methods on the `Where` clause:
+
+```csharp
+public async Task sample_usage(IQuerySession session)
+{
+    var fiveMinutesAgo = DateTime.UtcNow.AddMinutes(-5);
+    var tenMinutesAgo = DateTime.UtcNow.AddMinutes(-10);
+
+    // Query for documents modified between 5 and 10 minutes ago
+    var recents = await session.Query<Target>()
+        .Where(x => x.ModifiedSince(tenMinutesAgo))
+        .Where(x => x.ModifiedBefore(fiveMinutesAgo))
+        .ToListAsync();
+}
+```
+
+## Raw SQL querying
+
+For cases where LINQ doesn't have enough expressiveness, you can supply raw PostgreSQL SQL:
+
+```csharp
+// Query documents using a raw SQL WHERE fragment
+var results = await session.QueryAsync<Target>("(data ->> 'UpdatedAt') is null");
+```
+
+<Warning>
+Documents loaded via user-supplied SQL bypass Marten's identity map. The same document loaded via SQL and then by id in the same session may be two separate object instances.
+</Warning>
+
+## Compiled queries
+
+For hot query paths, Marten supports pre-compiled queries that parse the LINQ expression tree once and reuse the generated SQL on each invocation. This eliminates per-call parsing overhead.
+
+Define a compiled query by implementing `ICompiledQuery<TDoc, TResult>`:
+
+```csharp
+public class FindUserByUsername : ICompiledQuery<User, User?>
+{
+    public string Username { get; set; } = string.Empty;
+
+    public Expression<Func<IMartenQueryable<User>, User?>> QueryIs()
+    {
+        return q => q.FirstOrDefault(x => x.UserName == Username);
+    }
+}
+```
+
+Execute the compiled query through the session:
+
+```csharp
+var user = await session.QueryAsync(new FindUserByUsername { Username = "alice" });
+```
+
+<Tip>
+Use compiled queries in high-traffic endpoints where the same query shape is executed frequently. The performance gain comes from skipping expression tree parsing on every call.
+</Tip>
+
+## JSON streaming
+
+If you only need the raw JSON representation (for example, to forward it directly to an HTTP response), Marten can avoid full deserialization:
+
+```csharp
+public class GetIssueController : ControllerBase
+{
+    private readonly IQuerySession _session;
+
+    public GetIssueController(IQuerySession session)
+    {
+        _session = session;
+    }
+
+    [HttpGet("/issue/{issueId}")]
+    public Task<Issue> Get(Guid issueId)
+    {
+        return _session.LoadAsync<Issue>(issueId);
+    }
+
+    [HttpGet("/issue/fast/{issueId}")]
+    public Task GetFast(Guid issueId)
+    {
+        // Streams the raw JSONB directly to the HTTP response body
+        return _session.Json.WriteById<Issue>(issueId, HttpContext);
+    }
+}
+```
+
+## Batch queries
+
+Multiple independent queries can be combined into a single database round-trip using the `IBatchedQuery` API:
+
+```csharp
+var batch = session.CreateBatchQuery();
+
+// Queue up multiple independent queries
+var user = batch.Load<User>(userId);
+var issues = batch.Query<Issue>().Where(x => x.AssigneeId == userId).ToList();
+var count = batch.Query<Issue>().Count();
+
+// Execute all queued queries in a single round-trip
+await batch.Execute();
+
+// Results are now available
+var resolvedUser = await user;
+var resolvedIssues = await issues;
+var resolvedCount = await count;
+```
+
+## What's in the querying sub-section
+
+<CardGroup cols={2}>
+  <Card title="Document Database" icon="database" href="/documents/index">
+    Overview of all document storage features.
+  </Card>
+  <Card title="Sessions" icon="layer-group" href="/documents/sessions">
+    Lightweight, identity map, and dirty-tracking session types.
+  </Card>
+  <Card title="Indexing" icon="bolt" href="/documents/indexing/index">
+    Computed indexes, GIN/GiST, duplicated fields, and unique constraints.
+  </Card>
+  <Card title="Metadata" icon="brackets-curly" href="/documents/metadata">
+    Version tracking, soft deletes, and metadata columns.
+  </Card>
+</CardGroup>

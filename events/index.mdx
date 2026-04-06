@@ -1,0 +1,75 @@
+---
+title: Marten as Event Store
+description: An overview of Marten's event sourcing capabilities — streams, events, projections, and the async daemon.
+---
+
+## What is Event Sourcing?
+
+Event Sourcing is a design pattern in which the results of business operations are stored as a series of events rather than as mutable state.
+
+In contrast with state-oriented persistence that only keeps the latest version of an entity, Event Sourcing stores each state change as a separate, immutable event. This means no business data is ever lost. Each operation produces an event persisted to the database, enabling extended auditing, diagnostics, and business-wide analysis.
+
+Marten's Event Store is a powerful way to use PostgreSQL in an event sourcing style. Beyond simple event capture and raw stream access, Marten also helps you create "read side" views through its rich [projections](/events/projections) subsystem.
+
+## Terminology and Concepts
+
+| Term | Definition |
+|---|---|
+| **Event** | A persisted business event representing a state change or recorded action |
+| **Stream** | A related sequence of events that represents a single aggregate |
+| **Aggregate** | A projection that "aggregates" events from one stream into a single read-side view document |
+| **Projection** | Any strategy for generating "read side" views from raw event data |
+| **Inline Projection** | Executes as part of the event capture transaction and persists the view immediately |
+| **Async Projection** | Runs in a background process using eventual consistency, persisted as a document |
+| **Live Projection** | Evaluates a projected view from raw event data on demand, without persisting anything |
+
+## Event Types
+
+The only requirements Marten places on event types are:
+
+1. They must be **public, concrete types**
+2. They must be **bidirectionally serializable** with a JSON serializer like Newtonsoft.Json
+
+Event registration happens automatically when you append events. For production usage where you may query event data before appending anything, register event types upfront:
+
+```csharp
+var store = DocumentStore.For(_ =>
+{
+    _.DatabaseSchemaName = "samples";
+    _.Connection(ConnectionSource.ConnectionString);
+    _.AutoCreateSchemaObjects = AutoCreate.None;
+
+    _.Events.AddEventType(typeof(QuestStarted));
+    _.Events.AddEventType(typeof(MonsterSlayed));
+});
+```
+
+## Stream and Aggregate Types
+
+Stream aggregate types are purely marker types — they tell Marten what kind of aggregate a stream represents. There are no specific requirements on the type itself. The aggregate type marker is used for projection routing and for optimized projection rebuilds.
+
+## Explore the Event Store
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" href="/events/quickstart" icon="rocket">
+    Configure the event store and capture your first events in minutes.
+  </Card>
+  <Card title="Appending Events" href="/events/appending" icon="plus">
+    Start streams, append to existing ones, and handle concurrency.
+  </Card>
+  <Card title="Querying Events" href="/events/querying" icon="magnifying-glass">
+    Fetch streams, load individual events, and query with LINQ.
+  </Card>
+  <Card title="Projections" href="/events/projections" icon="table">
+    Build read models from events with inline, async, and live projections.
+  </Card>
+  <Card title="Async Daemon" href="/events/projections/async-daemon" icon="gear">
+    Run background projection processing with built-in leader election.
+  </Card>
+  <Card title="Rebuilding Projections" href="/events/projections/rebuilding" icon="arrow-rotate-left">
+    Replay events to rebuild projections after code changes.
+  </Card>
+  <Card title="Multi-Tenancy" href="/events/multitenancy" icon="users">
+    Capture and query events scoped to individual tenants.
+  </Card>
+</CardGroup>

@@ -1,0 +1,358 @@
+---
+title: "Document Metadata"
+description: "Marten tracks version, last-modified timestamps, soft-delete flags, tenant ID, correlation IDs, and custom headers alongside each document. Learn how to configure, access, and query this metadata."
+---
+
+Marten can track a rich set of metadata alongside every persisted document. Some columns are on by default; others are opt-in. Understanding what is tracked — and how to access it — helps you implement optimistic concurrency, audit trails, and soft-delete patterns without extra infrastructure.
+
+<Note>
+Metadata configuration applies to document storage only. It has no effect on projected documents created from event sourcing aggregations.
+</Note>
+
+## Available metadata columns
+
+| Column | Type | Enabled by default |
+|--------|------|--------------------|
+| `mt_last_modified` | `timestamptz` | Yes |
+| `mt_version` | `uuid` or `integer` | Yes |
+| `mt_dotnet_type` | `varchar` | Yes |
+| `correlation_id` | `varchar` | No — opt in |
+| `causation_id` | `varchar` | No — opt in |
+| `headers` | `jsonb` | No — opt in |
+| `mt_deleted` | `boolean` | Only when soft-deleted |
+| `mt_deleted_at` | `timestamptz` | Only when soft-deleted |
+| `mt_created_at` | `timestamptz` | No — opt in |
+| `tenant_id` | `varchar` | Yes, for multi-tenanted types |
+
+## Correlation ID, causation ID, and headers
+
+Enable these columns per document type or globally, then set the values on the session before saving:
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    opts.Connection("some connection string");
+
+    // Enable for a specific document type
+    opts.Schema.For<User>().Metadata(x =>
+    {
+        x.CorrelationId.Enabled = true;
+        x.CausationId.Enabled = true;
+        x.Headers.Enabled = true;
+    });
+
+    // Or globally for all document types
+    opts.Policies.ForAllDocuments(x =>
+    {
+        x.Metadata.CausationId.Enabled = true;
+        x.Metadata.CorrelationId.Enabled = true;
+        x.Metadata.Headers.Enabled = true;
+
+        // CreatedAt is opt-in
+        x.Metadata.CreatedAt.Enabled = true;
+    });
+});
+```
+
+Set the values at session time — they are written to any document modified during `SaveChangesAsync()`:
+
+```csharp
+public void SettingMetadata(IDocumentSession session, string correlationId, string causationId)
+{
+    // These values are persisted alongside any document changed by this session
+    session.CorrelationId = correlationId;
+    session.CausationId = causationId;
+}
+```
+
+Custom key/value headers are set individually:
+
+```csharp
+public void SetHeader(IDocumentSession session, string sagaId)
+{
+    session.SetHeader("saga-id", sagaId);
+}
+```
+
+## Mapping metadata to document members
+
+Marten can write metadata values directly onto document properties. This is opt-in and requires explicit mapping:
+
+```csharp
+public class DocWithMetadata
+{
+    public Guid Id { get; set; }
+
+    // other members
+
+    public Guid Version { get; set; }
+    public string Causation { get; set; }
+    public bool IsDeleted { get; set; }
+}
+```
+
+Configure the mapping in `StoreOptions`:
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    opts.Connection("some connection string");
+
+    opts.Schema.For<DocWithMetadata>().Metadata(m =>
+    {
+        m.Version.MapTo(x => x.Version);
+        m.CausationId.MapTo(x => x.Causation);
+        m.IsSoftDeleted.MapTo(x => x.IsDeleted);
+    });
+});
+```
+
+<Note>
+Mapping a document member to a metadata column implicitly enables that metadata column for collection.
+</Note>
+
+### ITracked interface
+
+For correlation, causation, and last-modified tracking, implement the `ITracked` marker interface and Marten wires everything automatically:
+
+```csharp
+public class MyTrackedDoc : ITracked
+{
+    public Guid Id { get; set; }
+    public string CorrelationId { get; set; }
+    public string CausationId { get; set; }
+    public string LastModifiedBy { get; set; }
+}
+```
+
+Any document implementing `ITracked` has correlation and causation tracking enabled, and Marten sets values on load and save.
+
+## Version tracking and optimistic concurrency
+
+### Guid-based versioning
+
+Marten tracks a `Guid` version for each document in `mt_version`. Enable optimistic concurrency checks via attribute or fluent configuration:
+
+```csharp
+[UseOptimisticConcurrency]
+public class CoffeeShop : Shop
+{
+    public string Name { get; set; } = "Starbucks";
+    public ICollection<Guid> Employees { get; set; } = new List<Guid>();
+}
+```
+
+Or programmatically:
+
+```csharp
+var store = DocumentStore.For(_ =>
+{
+    _.Schema.For<Issue>().UseOptimisticConcurrency(true);
+});
+```
+
+When two sessions load and then save the same document, the second save will throw `ConcurrencyException`:
+
+```csharp
+var session1Copy = await session1.LoadAsync<CoffeeShop>(doc1.Id);
+var session2Copy = await session2.LoadAsync<CoffeeShop>(doc1.Id);
+
+session2Copy.Name = "Dominican Joe's";
+await session2.SaveChangesAsync(); // succeeds
+
+session1Copy.Name = "Mozart's";
+await session1.SaveChangesAsync(); // throws ConcurrencyException
+```
+
+### IVersioned interface
+
+The `IVersioned` marker interface makes version tracking transparent — Marten always populates `Version` when loading or saving:
+
+```csharp
+public class MyVersionedDoc : IVersioned
+{
+    public Guid Id { get; set; }
+    public Guid Version { get; set; }
+}
+```
+
+### Integer revision-based versioning
+
+Marten 7 introduced numeric revisioning as a more explicit alternative. Enable it via the fluent interface:
+
+```csharp
+using var store = DocumentStore.For(opts =>
+{
+    opts.Connection("some connection string");
+
+    opts.Schema.For<Incident>().UseNumericRevisions(true);
+});
+```
+
+Or implement `IRevisioned`:
+
+```csharp
+public class Reservation : IRevisioned
+{
+    public Guid Id { get; set; }
+
+    // other properties
+
+    public int Version { get; set; }
+}
+```
+
+Or use the `[Version]` attribute on an `int` member:
+
+```csharp
+public class Order
+{
+    public Guid Id { get; set; }
+
+    [Version]
+    public int Version { get; set; }
+}
+```
+
+Working with numeric revisions:
+
+```csharp
+public static async Task try_revisioning(IDocumentSession session, Reservation reservation)
+{
+    // Insert creates the document at Version = 1
+    session.Insert(reservation);
+
+    // Store on an existing document assigns the next revision
+    session.Store(reservation);
+
+    // UpdateRevision enforces optimistic concurrency check
+    session.UpdateRevision(reservation, 3);
+
+    // TryUpdateRevision updates only if the supplied revision is greater than current
+    session.TryUpdateRevision(reservation, 3);
+
+    await session.SaveChangesAsync();
+}
+```
+
+## Soft deletes
+
+Instead of permanently removing rows, soft-deleted documents are marked with `mt_deleted = true` and a timestamp in `mt_deleted_at`. Marten automatically excludes them from queries unless you explicitly opt in.
+
+### Configuring soft deletes
+
+<Tabs>
+  <Tab title="Attribute">
+    ```csharp
+    [SoftDeleted]
+    public class SoftDeletedDoc
+    {
+        public Guid Id;
+    }
+    ```
+  </Tab>
+  <Tab title="Fluent interface">
+    ```csharp
+    var store = DocumentStore.For(_ =>
+    {
+        _.Schema.For<User>().SoftDeleted();
+    });
+    ```
+  </Tab>
+  <Tab title="ISoftDeleted interface">
+    ```csharp
+    public class MySoftDeletedDoc : ISoftDeleted
+    {
+        public Guid Id { get; set; }
+        public bool Deleted { get; set; }
+        public DateTimeOffset? DeletedAt { get; set; }
+    }
+    ```
+  </Tab>
+  <Tab title="Global policy">
+    ```csharp
+    using var store = DocumentStore.For(opts =>
+    {
+        opts.Connection("some connection string");
+        opts.Policies.AllDocumentsSoftDeleted();
+    });
+    ```
+  </Tab>
+</Tabs>
+
+### Querying soft-deleted documents
+
+```csharp
+// Default: deleted documents are filtered out automatically
+session.Query<User>().OrderBy(x => x.UserName).Select(x => x.UserName).ToList();
+
+// Include deleted documents with MaybeDeleted()
+session.Query<User>().Where(x => x.MaybeDeleted()).ToList();
+
+// Retrieve only deleted documents with IsDeleted()
+session.Query<User>().Where(x => x.IsDeleted()).ToList();
+
+// Filter by deletion timestamp
+session.Query<User>().Where(x => x.DeletedSince(epoch.Value)).ToList();
+session.Query<User>().Where(x => x.DeletedBefore(epoch.Value)).ToList();
+```
+
+### Hard deletes on soft-deleted types
+
+Force a permanent delete even on a soft-deleted document type:
+
+```csharp
+// By document
+session.HardDelete(document);
+
+// By type and identity
+session.HardDelete<User>(document.Id);
+
+// By type and criteria
+session.HardDeleteWhere<User>(x => x.Roles.Contains("admin"));
+```
+
+### Undoing soft deletes
+
+```csharp
+session.UndoDeleteWhere<User>(x => x.Id == userId);
+await session.SaveChangesAsync();
+```
+
+## Querying by last-modified time
+
+```csharp
+public async Task sample_usage(IQuerySession session)
+{
+    var fiveMinutesAgo = DateTime.UtcNow.AddMinutes(-5);
+    var tenMinutesAgo = DateTime.UtcNow.AddMinutes(-10);
+
+    // Documents modified between 5 and 10 minutes ago
+    var recents = await session.Query<Target>()
+        .Where(x => x.ModifiedSince(tenMinutesAgo))
+        .Where(x => x.ModifiedBefore(fiveMinutesAgo))
+        .ToListAsync();
+}
+```
+
+## Disabling all metadata
+
+For "lean" schemas with minimal overhead, disable all informational metadata columns:
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    opts.Connection("some connection string");
+
+    // Omit all informational metadata fields from the schema
+    opts.Policies.DisableInformationalFields();
+});
+```
+
+<Warning>
+Disabling all metadata also disables optimistic concurrency support, which relies on `mt_version`.
+</Warning>
+
+## Metadata-based indexes
+
+See the [Indexing](/documents/indexing) page for how to add indexes on metadata columns like `mt_last_modified` and `mt_deleted_at`.

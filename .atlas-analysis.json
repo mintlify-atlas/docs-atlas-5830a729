@@ -1,0 +1,103 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "Marten",
+  "projectDescription": "A .NET library that enables developers to use PostgreSQL as both a transactional document database and a fully-featured event store with ACID guarantees.",
+  "theme": "maple",
+  "primaryColor": "#6f5349",
+  "lightColor": "#ded6d0",
+  "darkColor": null,
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "getting-started",
+              "tutorials/index"
+            ]
+          },
+          {
+            "group": "Document Database",
+            "pages": [
+              "documents/index",
+              "documents/storing",
+              "documents/querying/index",
+              "documents/sessions",
+              "documents/indexing/index",
+              "documents/metadata",
+              "documents/partial-updates-patching",
+              "documents/multi-tenancy"
+            ]
+          },
+          {
+            "group": "Event Store",
+            "pages": [
+              "events/index",
+              "events/quickstart",
+              "events/appending",
+              "events/querying",
+              "events/projections/index",
+              "events/projections/async-daemon",
+              "events/projections/rebuilding",
+              "events/multitenancy"
+            ]
+          },
+          {
+            "group": "Configuration",
+            "pages": [
+              "configuration/hostbuilder",
+              "configuration/storeoptions",
+              "configuration/json",
+              "configuration/multitenancy",
+              "configuration/cli",
+              "configuration/retries"
+            ]
+          },
+          {
+            "group": "Schema & Operations",
+            "pages": [
+              "schema/migrations",
+              "schema/index",
+              "schema/extensions",
+              "diagnostics",
+              "testing/index"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Document database using PostgreSQL JSONB storage with LINQ querying",
+    "ACID-compliant event store with full event sourcing support",
+    "Rich projection system with inline, async, and live aggregation modes",
+    "Async Daemon for background projection processing and rebuilding",
+    "Multi-tenancy via separate databases, schemas, or row-level isolation",
+    "Automatic schema management and migration with zero-downtime support",
+    "Flexible indexing strategies including GIN/GiST, computed, and duplicated fields",
+    "ASP.NET Core integration with streaming endpoints and Aspire support",
+    "Strong-typed IDs and custom identity strategies",
+    "Native partial updates/patching API"
+  ],
+  "publicApiSurface": [
+    "IDocumentStore",
+    "IDocumentSession",
+    "IQuerySession",
+    "DocumentStore.For(connectionString)",
+    "services.AddMarten(options => ...)",
+    "IDocumentSession.Store<T>(document)",
+    "IDocumentSession.SaveChangesAsync()",
+    "IQuerySession.Query<T>()",
+    "IQuerySession.LoadAsync<T>(id)",
+    "IEventStore.Append(streamId, events)",
+    "IEventStore.StartStream<T>(events)",
+    "StoreOptions.Connection(connectionString)",
+    "StoreOptions.Projections.Add<T>(lifecycle)",
+    "StoreOptions.Schema.For<T>()",
+    "MartenServiceCollectionExtensions.AddMarten()",
+    "IDocumentSession.Patch<T>(id).Set(field, value)"
+  ]
+}

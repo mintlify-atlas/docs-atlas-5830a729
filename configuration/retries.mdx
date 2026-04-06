@@ -1,0 +1,133 @@
+---
+title: "Resiliency & Retries"
+description: "Configure Marten's Polly-based retry pipeline to handle transient PostgreSQL errors, customize retry counts and delays, and add your own exception handling policies."
+---
+
+Marten uses [Polly](https://www.pollydocs.org/) for all internal resiliency since v7. The built-in default covers the most common transient database errors with an exponential back-off strategy. You can replace or extend this pipeline to match your own resiliency requirements.
+
+<Note>
+Marten's previous homegrown `IRetryPolicy` mechanism was removed in v7 and fully replaced by Polly. If you were using `IRetryPolicy`, migrate to the `ConfigurePolly()` / `ExtendPolly()` APIs shown below.
+</Note>
+
+## Default retry behavior
+
+Out of the box, Marten configures Polly like this:
+
+```csharp
+builder.AddRetry(new()
+{
+    ShouldHandle = new PredicateBuilder()
+        .Handle<NpgsqlException>()
+        .Handle<MartenCommandException>()
+        .Handle<EventLoaderException>(),
+    MaxRetryAttempts = 3,
+    Delay = TimeSpan.FromMilliseconds(50),
+    BackoffType = DelayBackoffType.Exponential
+});
+```
+
+This retries up to **3 times** on `NpgsqlException`, `MartenCommandException`, and `EventLoaderException`, with an exponential back-off starting at 50 ms. The intent is to handle transient errors such as brief network disruptions or a momentarily overloaded PostgreSQL server.
+
+## Replacing the default pipeline
+
+Use `ConfigurePolly()` to completely replace Marten's default Polly configuration with your own:
+
+```csharp
+using var store = DocumentStore.For(opts =>
+{
+    opts.Connection("some connection string");
+
+    opts.ConfigurePolly(builder =>
+    {
+        builder.AddRetry(new()
+        {
+            ShouldHandle = new PredicateBuilder()
+                .Handle<NpgsqlException>()
+                .Handle<MartenCommandException>(),
+            MaxRetryAttempts = 10,
+            Delay = TimeSpan.FromMilliseconds(50),
+            BackoffType = DelayBackoffType.Linear
+        });
+    });
+});
+```
+
+<Warning>
+`ConfigurePolly()` replaces Marten's entire default pipeline. Any exceptions not listed in your `ShouldHandle` predicate will no longer be retried. Make sure to include `NpgsqlException` and `MartenCommandException` unless you deliberately want to suppress retries for those.
+</Warning>
+
+## Extending the default pipeline
+
+Use `ExtendPolly()` to add your own policies on top of Marten's defaults. User-supplied policies run **before** the default policies, so they take precedence:
+
+```csharp
+using var store = DocumentStore.For(opts =>
+{
+    opts.Connection("some connection string");
+
+    opts.ExtendPolly(builder =>
+    {
+        // This policy runs first, before Marten's built-in retry
+        builder.AddRetry(new()
+        {
+            ShouldHandle = new PredicateBuilder()
+                .Handle<ApplicationException>(),
+            MaxRetryAttempts = 3,
+            Delay = TimeSpan.FromMilliseconds(50),
+            BackoffType = DelayBackoffType.Linear
+        });
+    });
+});
+```
+
+## Combining multiple policies
+
+Polly pipelines can stack multiple strategies. For example, add a circuit breaker on top of retries:
+
+```csharp
+opts.ConfigurePolly(builder =>
+{
+    builder.AddRetry(new()
+    {
+        ShouldHandle = new PredicateBuilder()
+            .Handle<NpgsqlException>()
+            .Handle<MartenCommandException>(),
+        MaxRetryAttempts = 3,
+        Delay = TimeSpan.FromMilliseconds(50),
+        BackoffType = DelayBackoffType.Exponential
+    });
+
+    builder.AddCircuitBreaker(new()
+    {
+        ShouldHandle = new PredicateBuilder()
+            .Handle<NpgsqlException>(),
+        FailureRatio = 0.5,
+        SamplingDuration = TimeSpan.FromSeconds(10),
+        MinimumThroughput = 5,
+        BreakDuration = TimeSpan.FromSeconds(30)
+    });
+});
+```
+
+## Quick reference
+
+| Method | Effect |
+| ------ | ------ |
+| `opts.ConfigurePolly(builder => ...)` | Replaces the entire default Polly pipeline |
+| `opts.ExtendPolly(builder => ...)` | Prepends custom policies before the defaults |
+
+| Back-off type | Behavior |
+| ------------- | -------- |
+| `DelayBackoffType.Constant` | Same delay between every retry |
+| `DelayBackoffType.Linear` | Delay increases linearly (50 ms, 100 ms, 150 ms, ...) |
+| `DelayBackoffType.Exponential` | Delay doubles each attempt (50 ms, 100 ms, 200 ms, ...) |
+
+## Handled exceptions
+
+The default pipeline retries on these exception types:
+
+| Exception | Typical cause |
+| --------- | ------------- |
+| `NpgsqlException` | Low-level PostgreSQL / Npgsql transport errors |
+| `MartenCommandException` | Marten-wrapped command failure (wraps `NpgsqlException`) |
+| `EventLoaderException` | Transient failure loading events in the async daemon |

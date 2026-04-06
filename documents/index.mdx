@@ -1,0 +1,83 @@
+---
+title: "Document Database Overview"
+description: "Marten uses PostgreSQL's JSONB type to store and query .NET objects as documents, eliminating explicit ORM mapping while supporting rich querying, indexing, and multi-tenancy."
+---
+
+Marten's original focus was enabling PostgreSQL as a document database for .NET developers. Rather than mapping .NET types to flat relational tables as an ORM does, Marten serializes .NET objects to JSON and persists them using PostgreSQL's `JSONB` data type. Combined with PostgreSQL's rich JSONB querying and indexing capabilities, this approach is highly effective for many application persistence needs.
+
+## Why use Marten as a document database?
+
+When your domain model consists of relatively self-contained entities — and you don't need to model complex cross-type relationships — Marten can make your team significantly more productive compared to ORM or purely relational approaches:
+
+- **No explicit mapping** — annotate or configure nothing; any serializable POCO works as a document
+- **Schema evolution** — entities can gain or lose fields without requiring database migration scripts
+- **Built-in schema management** — Marten creates and migrates database tables at startup, so you can focus on your domain
+
+## How documents are stored
+
+Every document type gets its own table (e.g., `mt_doc_user`) with at minimum two columns:
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | varies | Primary key derived from the document's identity member |
+| `data` | `jsonb` | The full serialized document |
+
+Additional metadata columns (`mt_version`, `mt_last_modified`, etc.) are added automatically based on your configuration. All reads and writes go through a session (`IQuerySession` or `IDocumentSession`) that manages connection, transaction, and unit-of-work lifecycles.
+
+## Key concepts
+
+<CardGroup cols={2}>
+  <Card title="Storing Documents" icon="database" href="/documents/storing">
+    Store, Insert, Update, and bulk-insert documents. Understand how Marten's upsert semantics work.
+  </Card>
+  <Card title="Sessions" icon="server" href="/documents/sessions">
+    Lightweight, identity-map, and dirty-tracking sessions. Unit of work pattern and SaveChangesAsync.
+  </Card>
+  <Card title="Querying Documents" icon="magnifying-glass" href="/documents/querying">
+    LINQ queries, loading by identity, compiled queries, JSON streaming, and batch queries.
+  </Card>
+  <Card title="Indexing" icon="bolt" href="/documents/indexing">
+    Computed indexes, duplicated fields, full-text search, unique constraints, and foreign keys.
+  </Card>
+  <Card title="Document Metadata" icon="tag" href="/documents/metadata">
+    Version tracking, last-modified timestamps, soft deletes, correlation IDs, and custom headers.
+  </Card>
+  <Card title="Partial Updates & Patching" icon="pen" href="/documents/partial-updates-patching">
+    Native JSON patching to update fields, increment values, or modify collections without a full round-trip.
+  </Card>
+  <Card title="Multi-Tenancy" icon="building" href="/documents/multi-tenancy">
+    Conjoined tenancy via tenant ID column, table partitioning by tenant, and per-tenant session scoping.
+  </Card>
+</CardGroup>
+
+## Document identity
+
+Every document type must have an identity member named `id`, `Id`, or `ID` (public field or property). Marten supports:
+
+- `Guid` (default, uses sequential CombGuid for insert efficiency)
+- `int` / `long` (HiLo sequence generation)
+- `string` (you supply the value, or use the identity-key strategy)
+- Strong typed identifier wrappers (e.g., `record struct InvoiceId(Guid Value)`)
+- Custom identity generation via `IIdGeneration`
+
+<Note>
+When using `Guid`, `int`, or `long` identifiers, Marten assigns the identity immediately when you call `IDocumentSession.Store()`, before `SaveChangesAsync()` is called.
+</Note>
+
+## Quick start
+
+```csharp
+// Configure the store
+using var store = DocumentStore.For("Host=localhost;Database=myapp;Username=postgres;Password=secret");
+
+// Write documents
+await using var session = store.LightweightSession();
+session.Store(new User { UserName = "alice" });
+await session.SaveChangesAsync();
+
+// Query documents
+await using var query = store.QuerySession();
+var users = await query.Query<User>()
+    .Where(x => x.UserName.StartsWith("a"))
+    .ToListAsync();
+```

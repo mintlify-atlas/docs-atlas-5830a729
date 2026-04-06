@@ -1,0 +1,342 @@
+---
+title: "Multi-Tenancy Configuration"
+description: "Configure Marten multi-tenancy: conjoined shared schema, separate databases per tenant, master-table dynamic discovery, sharded database pooling, and custom ITenancy implementations."
+---
+
+Marten supports two broad styles of multi-tenancy that can be combined:
+
+- **Conjoined (shared schema)** — all tenant data lives in the same tables, separated by a `tenant_id` column.
+- **Database per tenant** — each tenant (or group of tenants) gets its own PostgreSQL database.
+
+This page covers the database-per-tenant strategies and how to combine them with conjoined tenancy. For query-level conjoined tenancy configuration, see [Document Multi-Tenancy](/documents/multi-tenancy).
+
+<AccordionGroup>
+  <Accordion title="Can I combine conjoined and database-per-tenant?">
+    Yes. You can use separate databases per tenant *and* store sub-tenanted data within each database using conjoined tenancy.
+  </Accordion>
+  <Accordion title="Does the async daemon work with multiple databases?">
+    Yes. The async daemon discovers all registered databases and runs projections independently per database. No extra configuration is needed.
+  </Accordion>
+  <Accordion title="Can databases use different schemas?">
+    No. All tenant databases must have an identical schema structure.
+  </Accordion>
+  <Accordion title="Do the CLI tools work with multiple databases?">
+    Yes. Commands like `db-apply` and `db-assert` run against all configured tenant databases.
+  </Accordion>
+</AccordionGroup>
+
+## Tenant ID case sensitivity
+
+To avoid silent bugs caused by case mismatches in tenant IDs, configure Marten to normalize all incoming tenant IDs:
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    // Default — case-sensitive comparisons
+    opts.TenantIdStyle = TenantIdStyle.CaseSensitive;
+
+    // Force all tenant IDs to lower case
+    opts.TenantIdStyle = TenantIdStyle.ForceLowerCase;
+
+    // Force all tenant IDs to upper case
+    opts.TenantIdStyle = TenantIdStyle.ForceUpperCase;
+});
+```
+
+## Strategy 1: Static database mapping
+
+Use `MultiTenantedDatabases()` when your tenant databases are provisioned upfront and the set of tenants is known at startup.
+
+```csharp
+_host = await Host.CreateDefaultBuilder()
+    .ConfigureServices(services =>
+    {
+        services.AddMarten(opts =>
+            {
+                opts.MultiTenantedDatabases(x =>
+                {
+                    // Multiple tenants sharing one database
+                    x.AddMultipleTenantDatabase(db1ConnectionString, "database1")
+                        .ForTenants("tenant1", "tenant2");
+
+                    // Each tenant gets its own database
+                    x.AddSingleTenantDatabase(tenant3ConnectionString, "tenant3");
+                    x.AddSingleTenantDatabase(tenant4ConnectionString, "tenant4");
+                });
+
+                opts.RegisterDocumentType<User>();
+                opts.RegisterDocumentType<Target>();
+            })
+            .ApplyAllDatabaseChangesOnStartup();
+    }).StartAsync();
+```
+
+<Note>
+Marten does **not** automatically create the physical databases for static mapping. The databases must already exist.
+</Note>
+
+## Strategy 2: Single-server dynamic tenancy
+
+`MultiTenantedWithSingleServer()` targets a single PostgreSQL instance and allows Marten to create new tenant databases on the fly when a new tenant ID is encountered. This is most useful for development and automated testing.
+
+```csharp
+_host = await Host.CreateDefaultBuilder()
+    .ConfigureServices(services =>
+    {
+        services.AddMarten(opts =>
+        {
+            opts.MultiTenantedWithSingleServer(
+                ConnectionSource.ConnectionString,
+                t => t
+                    // Multiple tenant IDs mapped to one named database
+                    .WithTenants("tenant1", "tenant2").InDatabaseNamed("database1")
+
+                    // Each of these gets its own database
+                    .WithTenants("tenant3", "tenant4")
+            );
+
+            opts.RegisterDocumentType<User>();
+        }).ApplyAllDatabaseChangesOnStartup();
+    }).StartAsync();
+```
+
+## Strategy 3: Master table tenancy
+
+Introduced in Marten 7, this strategy stores tenant-to-connection-string mappings in a dedicated database table. New tenants can be added at runtime without restarting the application.
+
+```csharp
+using var host = await Host.CreateDefaultBuilder()
+    .ConfigureServices(services =>
+    {
+        services.AddMarten(sp =>
+            {
+                var configuration = sp.GetRequiredService<IConfiguration>();
+                var masterConnection = configuration.GetConnectionString("master");
+                var options = new StoreOptions();
+
+                options.MultiTenantedDatabasesWithMasterDatabaseTable(x =>
+                {
+                    x.ConnectionString = masterConnection;
+
+                    // Schema for the mt_tenant_databases tracking table
+                    x.SchemaName = "tenants";
+
+                    // Override AutoCreate for just the master table
+                    x.AutoCreate = AutoCreate.CreateOrUpdate;
+
+                    // Seed tenants on startup (upsert behavior)
+                    x.RegisterDatabase("tenant1", configuration.GetConnectionString("tenant1"));
+                    x.RegisterDatabase("tenant2", configuration.GetConnectionString("tenant2"));
+                    x.RegisterDatabase("tenant3", configuration.GetConnectionString("tenant3"));
+
+                    // Tag application name to all connection strings for diagnostics
+                    x.ApplicationName = "MyApplication";
+                });
+
+                return options;
+            })
+            .ApplyAllDatabaseChangesOnStartup();
+    }).StartAsync();
+```
+
+At runtime, opening a session for a tenant triggers a table lookup if the tenant isn't already in memory:
+
+```csharp
+using var session = store.LightweightSession("tenant1");
+```
+
+Marten caches the result so subsequent lookups are in-memory only.
+
+<Tip>
+Marten 7+ async daemon automatically detects newly added tenant databases and spins up projection processing for them with zero downtime.
+</Tip>
+
+## Strategy 4: Sharded database pooling
+
+For extreme scale — hundreds of billions of events across many tenants — Marten provides a sharded tenancy model that distributes tenants across a pool of databases. Each database uses native PostgreSQL `LIST` partitioning per tenant.
+
+### Configuration
+
+```csharp
+builder.Services.AddMarten(opts =>
+{
+    opts.MultiTenantedWithShardedDatabases(x =>
+    {
+        x.ConnectionString = masterConnectionString;
+        x.SchemaName = "tenants";
+        x.PartitionSchemaName = "partitions";
+
+        // Seed the database pool
+        x.AddDatabase("shard_01", shard1ConnectionString);
+        x.AddDatabase("shard_02", shard2ConnectionString);
+        x.AddDatabase("shard_03", shard3ConnectionString);
+        x.AddDatabase("shard_04", shard4ConnectionString);
+
+        // Tenant assignment strategy
+        x.UseHashAssignment(); // default
+    });
+});
+```
+
+Calling `MultiTenantedWithShardedDatabases()` automatically enables:
+
+- `Policies.AllDocumentsAreMultiTenanted()`
+- `Events.TenancyStyle = TenancyStyle.Conjoined`
+- `Policies.PartitionMultiTenantedDocumentsUsingMartenManagement()`
+
+### Tenant assignment strategies
+
+<Tabs>
+  <Tab title="Hash assignment (default)">
+    Uses a deterministic FNV-1a hash of the tenant ID modulo the number of available databases. No database queries required for the assignment decision.
+
+    ```csharp
+    x.UseHashAssignment();
+    ```
+
+    Best for systems where tenants are roughly equal in size.
+  </Tab>
+  <Tab title="Smallest database">
+    Assigns new tenants to the database with the fewest existing tenants. Supports a custom sizing strategy.
+
+    ```csharp
+    x.UseSmallestDatabaseAssignment();
+
+    // Or with a custom sizing strategy:
+    x.UseSmallestDatabaseAssignment(new MyCustomSizingStrategy());
+    ```
+
+    Implement `IDatabaseSizingStrategy` to use custom metrics (row counts, disk usage, etc.):
+
+    ```csharp
+    public interface IDatabaseSizingStrategy
+    {
+        ValueTask<string> FindSmallestDatabaseAsync(
+            IReadOnlyList<PooledDatabase> databases);
+    }
+    ```
+
+    Best for systems where tenants vary significantly in size.
+  </Tab>
+  <Tab title="Explicit assignment">
+    Requires every tenant to be pre-registered before use. Throws `UnknownTenantIdException` for unrecognized tenant IDs.
+
+    ```csharp
+    x.UseExplicitAssignment();
+    ```
+
+    Best for regulated environments where tenant placement must be deliberate.
+  </Tab>
+  <Tab title="Custom strategy">
+    Implement `ITenantAssignmentStrategy` for fully custom placement logic:
+
+    ```csharp
+    public interface ITenantAssignmentStrategy
+    {
+        ValueTask<string> AssignTenantToDatabaseAsync(
+            string tenantId,
+            IReadOnlyList<PooledDatabase> availableDatabases);
+    }
+    ```
+
+    ```csharp
+    x.UseCustomAssignment(new MyStrategy());
+    ```
+
+    The strategy is called under a PostgreSQL advisory lock — no concurrency handling is needed in your implementation.
+  </Tab>
+</Tabs>
+
+### Admin API for sharded tenancy
+
+```csharp
+// Auto-assign a tenant using the configured strategy
+var dbId = await store.Advanced.AddTenantToShardAsync("new-tenant", ct);
+
+// Assign a tenant to a specific database
+await store.Advanced.AddTenantToShardAsync("vip-tenant", "shard_01", ct);
+
+// Add a new database to the pool at runtime
+await store.Advanced.AddDatabaseToPoolAsync("shard_05", newConnectionString, ct);
+
+// Mark a database as full — no new tenants assigned here
+await store.Advanced.MarkDatabaseFullAsync("shard_01", ct);
+```
+
+### Registry tables
+
+The sharded strategy maintains two tables in the master database:
+
+**`mt_database_pool`**
+
+| Column | Type | Description |
+| ------ | ---- | ----------- |
+| `database_id` | `VARCHAR` (PK) | Unique database identifier |
+| `connection_string` | `VARCHAR NOT NULL` | PostgreSQL connection string |
+| `is_full` | `BOOLEAN NOT NULL DEFAULT false` | When true, no new tenants are assigned |
+| `tenant_count` | `INTEGER NOT NULL DEFAULT 0` | Current tenant count |
+
+**`mt_tenant_assignments`**
+
+| Column | Type | Description |
+| ------ | ---- | ----------- |
+| `tenant_id` | `VARCHAR` (PK) | The tenant identifier |
+| `database_id` | `VARCHAR NOT NULL` (FK) | References `mt_database_pool.database_id` |
+| `assigned_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | Assignment timestamp |
+
+## Applying schema changes dynamically
+
+If you don't call `ApplyAllDatabaseChangesOnStartup()`, Marten will attempt to apply schema changes lazily on first session access — which can cause cold-start latency, timeouts, or deadlocks. For tenants whose IDs are not known at startup, apply changes explicitly during tenant initialization:
+
+```csharp
+var tenant = await theStore.Tenancy.GetTenantAsync(tenantId);
+await tenant.Database.ApplyAllConfiguredChangesToDatabaseAsync();
+```
+
+## Administering multiple databases
+
+`IDocumentStore.Advanced` and `IDocumentStore.Storage` expose multi-database operations:
+
+```csharp
+// Apply schema changes to all databases
+await store.Storage.ApplyAllConfiguredChangesToDatabaseAsync();
+
+// Apply to the default database only
+await store.Storage.Database.ApplyAllConfiguredChangesToDatabaseAsync();
+
+// Find and operate on a specific tenant database
+var database = await store.Storage.FindOrCreateDatabase("tenant1");
+await database.ApplyAllConfiguredChangesToDatabaseAsync();
+await database.CompletelyRemoveAllAsync();
+var state = await database.FetchEventStoreStatistics();
+```
+
+## Custom tenancy strategy
+
+If none of the built-in strategies fit, implement `ITenancy`:
+
+```csharp
+public interface ITenancy : IDatabaseSource, IDisposable, IDatabaseUser
+{
+    Tenant Default { get; }
+    IDocumentCleaner Cleaner { get; }
+    Tenant GetTenant(string tenantId);
+    ValueTask<Tenant> GetTenantAsync(string tenantId);
+    ValueTask<IMartenDatabase> FindOrCreateDatabase(string tenantIdOrDatabaseIdentifier);
+    bool IsTenantStoredInCurrentDatabase(IMartenDatabase database, string tenantId);
+}
+```
+
+Register the custom implementation:
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    opts.Connection("connection string");
+    opts.Tenancy = new MySpecialTenancy();
+});
+```
+
+<Warning>
+Implementing a custom `ITenancy` is non-trivial. Review the existing implementations in the Marten codebase first, and ask in the [Marten Discord](https://discord.gg/WMxrvegf8H) if you have questions.
+</Warning>

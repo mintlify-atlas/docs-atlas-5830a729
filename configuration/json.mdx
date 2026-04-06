@@ -1,0 +1,229 @@
+---
+title: "JSON Serialization"
+description: "Configure Marten's JSON serialization layer: choose between System.Text.Json and Newtonsoft.Json, control casing and enum storage, handle private members, and plug in a custom serializer."
+---
+
+JSON serialization is a core part of Marten's persistence model — every document is stored as `jsonb` in PostgreSQL, and every query that targets JSON fields depends on the serializer's naming conventions. Marten exposes the serializer as a pluggable component so you can tune it to match your application's needs.
+
+## Choosing a serializer
+
+Marten ships with **System.Text.Json** as the default serializer since v8. Newtonsoft.Json is available as an opt-in for projects that need its richer feature set.
+
+```csharp
+var store = DocumentStore.For(_ =>
+{
+    _.Connection("some connection string");
+
+    // System.Text.Json (default since v8)
+    _.UseSystemTextJsonForSerialization();
+
+    // Newtonsoft.Json (opt-in)
+    _.UseNewtonsoftForSerialization();
+});
+```
+
+<Note>
+Before Marten v8, Newtonsoft.Json was the default serializer. Existing projects upgrading to v8 may need to call `_.UseNewtonsoftForSerialization()` explicitly to keep current behavior.
+</Note>
+
+## Enum storage
+
+By default enums are stored as integers. Store them as strings for human-readable JSON and easier schema evolution:
+
+<CodeGroup>
+
+```csharp System.Text.Json
+var store = DocumentStore.For(_ =>
+{
+    _.UseSystemTextJsonForSerialization(enumStorage: EnumStorage.AsString);
+});
+```
+
+```csharp Newtonsoft.Json
+var store = DocumentStore.For(_ =>
+{
+    _.UseNewtonsoftForSerialization(enumStorage: EnumStorage.AsString);
+});
+```
+
+</CodeGroup>
+
+## Field name casing
+
+By default Marten stores field names exactly as they are declared in C# (PascalCase). You can switch to `camelCase` or `snake_case`:
+
+<CodeGroup>
+
+```csharp System.Text.Json
+var store = DocumentStore.For(_ =>
+{
+    _.UseSystemTextJsonForSerialization(casing: Casing.CamelCase);
+    // or: Casing.SnakeCase
+});
+```
+
+```csharp Newtonsoft.Json
+var store = DocumentStore.For(_ =>
+{
+    _.UseNewtonsoftForSerialization(casing: Casing.CamelCase);
+});
+```
+
+</CodeGroup>
+
+<Warning>
+Do **not** set Newtonsoft's `ContractResolver` to `CamelCasePropertyNamesContractResolver` directly. Marten's LINQ-to-SQL translation reads the casing from the `ISerializer.Casing` property — bypassing it will cause queries to silently return wrong results. Always use Marten's `casing:` parameter instead.
+</Warning>
+
+## Non-public members
+
+### Newtonsoft.Json
+
+By default Newtonsoft.Json only deserializes properties with public setters. Enable non-public access using `nonPublicMembersStorage`:
+
+```csharp
+var store = DocumentStore.For(_ =>
+{
+    _.UseNewtonsoftForSerialization(
+        nonPublicMembersStorage: NonPublicMembersStorage.NonPublicSetters);
+});
+```
+
+Available options:
+
+| Value | Effect |
+| ----- | ------ |
+| `NonPublicSetters` | Deserialize via non-public property setters |
+| `NonPublicDefaultConstructor` | Construct via a non-public default constructor |
+| `NonPublicConstructor` | Use any constructor (resolved by `[JsonConstructor]`, parameter count, then default) |
+| `All` | Enable all of the above |
+
+### System.Text.Json
+
+STJ does not support non-public setters by default. Two workarounds are available:
+
+1. Mark the property with `[JsonInclude]`:
+
+```csharp
+public class Order
+{
+    [JsonInclude]
+    public string Reference { get; private set; }
+}
+```
+
+2. Use an `init` setter:
+
+```csharp
+public class Order
+{
+    public string Reference { get; init; }
+}
+```
+
+## Polymorphic serialization (STJ, .NET 9+)
+
+When storing types annotated with `[JsonDerivedType]` inside documents, PostgreSQL's `jsonb` storage does not guarantee property ordering, which can break STJ's type discriminator lookup. Enable out-of-order metadata support explicitly:
+
+```csharp
+options.AllowOutOfOrderMetadataProperties = true;
+```
+
+<Note>
+This applies to types stored *within* documents. For polymorphism at the root document level, configure document hierarchies via `StoreOptions.Schema.For<T>()` in your store options.
+</Note>
+
+## Collection storage (Newtonsoft.Json only)
+
+By default Newtonsoft.Json stores collections with `$type` and `$value` metadata for strong typing. This can break nested collection queries. Switch to plain JSON arrays with `CollectionStorage.AsArray`:
+
+```csharp
+var store = DocumentStore.For(_ =>
+{
+    _.UseNewtonsoftForSerialization(collectionStorage: CollectionStorage.AsArray);
+});
+```
+
+This affects `ICollection<>`, `IList<>`, `IReadOnlyCollection<>`, and `IEnumerable<>`.
+
+## Advanced configuration
+
+Pass a `configure` lambda for settings not covered by the named parameters:
+
+```csharp
+var store = DocumentStore.For(_ =>
+{
+    _.UseNewtonsoftForSerialization(
+        enumStorage: EnumStorage.AsString,
+        configure: settings =>
+        {
+            settings.DateTimeZoneHandling = DateTimeZoneHandling.RoundtripKind;
+            settings.ConstructorHandling = ConstructorHandling.AllowNonPublicDefaultConstructor;
+        });
+
+    _.UseSystemTextJsonForSerialization(
+        enumStorage: EnumStorage.AsString,
+        configure: settings =>
+        {
+            settings.MaxDepth = 100;
+        });
+});
+```
+
+## External serializer instance
+
+Configure a serializer separately and pass it via `Serializer()`:
+
+```csharp
+var serializer = new Marten.Services.JsonNetSerializer();
+serializer.EnumStorage = EnumStorage.AsString;
+serializer.Configure(_ =>
+{
+    _.DateTimeZoneHandling = DateTimeZoneHandling.RoundtripKind;
+    _.ConstructorHandling = ConstructorHandling.AllowNonPublicDefaultConstructor;
+});
+
+var store = DocumentStore.For(_ =>
+{
+    _.Serializer(serializer);
+});
+```
+
+## Custom serializer
+
+For full control — or to integrate a serializer Marten doesn't bundle — implement the `ISerializer` interface and register it:
+
+```csharp
+public interface ISerializer
+{
+    EnumStorage EnumStorage { get; }
+    Casing Casing { get; }
+    ValueCasting ValueCasting { get; }
+
+    string ToJson(object? document);
+    T FromJson<T>(Stream stream);
+    T FromJson<T>(DbDataReader reader, int index);
+    ValueTask<T> FromJsonAsync<T>(Stream stream, CancellationToken cancellationToken = default);
+    // ... additional async overloads
+    string ToCleanJson(object? document);
+    string ToJsonWithTypes(object document);
+}
+```
+
+Plug it in with:
+
+```csharp
+var store = DocumentStore.For(_ =>
+{
+    _.Connection("the connection string");
+    _.Serializer<MyCustomSerializer>();
+});
+```
+
+<Tip>
+Always set `ISerializer.Casing` to reflect your actual naming convention. Marten's LINQ provider reads this property to generate correct SQL path expressions inside JSON documents.
+</Tip>
+
+<Warning>
+Discuss custom serializer integrations with the Marten team before undertaking significant effort. The `ISerializer` contract has internal assumptions that are easy to violate.
+</Warning>

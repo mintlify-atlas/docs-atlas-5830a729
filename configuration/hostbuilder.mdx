@@ -1,0 +1,364 @@
+---
+title: "Bootstrapping with IHost"
+description: "Register Marten with AddMarten(), configure sessions, use NpgsqlDataSource for Aspire, and access IDocumentStore and IDocumentSession via dependency injection."
+---
+
+Marten integrates with any .NET `IHost`-based application through the `AddMarten()` extension method on `IServiceCollection`. This is the recommended entry point for ASP.NET Core applications, Worker Services, and any host using the generic host builder.
+
+## Quickstart
+
+The minimum viable setup passes a connection string and chains `.UseLightweightSessions()` for better performance:
+
+```csharp
+builder.Services.AddMarten(options =>
+{
+    options.Connection(builder.Configuration.GetConnectionString("Marten")!);
+
+    // Optional: store documents in a schema other than "public"
+    options.DatabaseSchemaName = "other";
+})
+// Recommended for new projects — skips identity map overhead
+.UseLightweightSessions();
+```
+
+<Note>
+All examples on this page assume the default `Microsoft.Extensions.DependencyInjection` container. Marten can also be used with any other IoC container or with no IoC container at all.
+</Note>
+
+### Services registered by AddMarten()
+
+`AddMarten()` adds three services to the container:
+
+| Service | Lifetime | Purpose |
+| ------- | -------- | ------- |
+| `IDocumentStore` | Singleton | Opens sessions, manages schema, runs bulk inserts |
+| `IDocumentSession` | Scoped | Read and write operations (includes identity map by default) |
+| `IQuerySession` | Scoped | Read-only queries |
+
+## Registration styles
+
+<Tabs>
+  <Tab title="Connection string">
+    Pass a connection string directly when you need zero additional configuration:
+
+    ```csharp
+    var connectionString = Configuration.GetConnectionString("postgres");
+    services.AddMarten(connectionString);
+    ```
+  </Tab>
+  <Tab title="Nested closure">
+    Use a lambda to configure `StoreOptions` inline:
+
+    ```csharp
+    services.AddMarten(opts =>
+    {
+        opts.Connection(connectionString);
+    });
+
+    // Disable auto-migration and dynamic codegen in production
+    services.CritterStackDefaults(x =>
+    {
+        x.Production.GeneratedCodeMode = TypeLoadMode.Static;
+        x.Production.ResourceAutoCreate = AutoCreate.None;
+    });
+    ```
+  </Tab>
+  <Tab title="StoreOptions object">
+    Build a `StoreOptions` object externally and hand it to `AddMarten()`:
+
+    ```csharp
+    var options = new StoreOptions();
+    options.Connection(connectionString);
+
+    services.AddMarten(options);
+
+    services.CritterStackDefaults(x =>
+    {
+        x.Production.GeneratedCodeMode = TypeLoadMode.Static;
+        x.Production.ResourceAutoCreate = AutoCreate.None;
+    });
+    ```
+  </Tab>
+</Tabs>
+
+## Using NpgsqlDataSource
+
+`NpgsqlDataSource` is the preferred connection mode for .NET Aspire applications and any scenario where you want Npgsql-level logging or pooling control. Register the data source first, then call `.UseNpgsqlDataSource()`:
+
+```csharp
+services.AddNpgsqlDataSource(ConnectionSource.ConnectionString);
+
+services.AddMarten()
+    .UseLightweightSessions()
+    .UseNpgsqlDataSource();
+```
+
+<Tip>
+You must use `UseNpgsqlDataSource()` to opt into Npgsql's structured logging. See the [Npgsql logging documentation](https://www.npgsql.org/doc/diagnostics/logging.html) for details.
+</Tip>
+
+### Keyed data sources (.NET 8+)
+
+When you need multiple data sources in the same host, register a keyed `NpgsqlDataSource` and pass the key to `UseNpgsqlDataSource()`:
+
+```csharp
+const string dataSourceKey = "marten_data_source";
+
+services.AddNpgsqlDataSource(ConnectionSource.ConnectionString, serviceKey: dataSourceKey);
+
+services.AddMarten()
+    .UseLightweightSessions()
+    .UseNpgsqlDataSource(dataSourceKey);
+```
+
+### Multi-host data sources (read replicas)
+
+Marten supports `NpgsqlMultiHostDataSource` for spreading read queries across replicas. Set your connection string to include multiple hosts, then configure the read preference:
+
+```csharp
+// Connection string format:
+// Host=primary.db.com,replica1.db.com;Database=marten;...
+
+services.AddMultiHostNpgsqlDataSource(ConnectionSource.ConnectionString);
+
+services.AddMarten(x =>
+    {
+        x.Advanced.MultiHostSettings.ReadSessionPreference = TargetSessionAttributes.PreferStandby;
+    })
+    .UseLightweightSessions()
+    .UseNpgsqlDataSource();
+```
+
+<Warning>
+Marten only applies the read preference for `IQuerySession` queries using a Marten-managed connection. `IDocumentSession` writes and internal async daemon queries always use the primary node.
+</Warning>
+
+## Composite configuration with ConfigureMarten()
+
+For modular monoliths or integration test overrides, you can apply additional configuration after `AddMarten()` using `ConfigureMarten()`. Configuration is applied in registration order before the `DocumentStore` is built.
+
+```csharp
+// In a "users" module
+public static IServiceCollection AddUserModule(this IServiceCollection services)
+{
+    services.ConfigureMarten(opts =>
+    {
+        opts.RegisterDocumentType<User>();
+    });
+
+    return services;
+}
+```
+
+Wiring it together in `Program.cs`:
+
+```csharp
+using var host = await Host.CreateDefaultBuilder()
+    .ConfigureServices(services =>
+    {
+        services.AddMarten("some connection string");
+        services.AddLogging();
+        services.AddUserModule();
+    }).StartAsync();
+```
+
+### IConfigureMarten interface
+
+For more control, implement `IConfigureMarten` directly — this also gives you access to the full `IServiceProvider`:
+
+```csharp
+internal class UserMartenConfiguration : IConfigureMarten
+{
+    public void Configure(IServiceProvider services, StoreOptions options)
+    {
+        options.RegisterDocumentType<User>();
+    }
+}
+
+// Register it
+services.AddSingleton<IConfigureMarten, UserMartenConfiguration>();
+
+// For ancillary stores, use the generic form:
+services.AddSingleton<IConfigureMarten<IInvoicingStore>, InvoicingStoreConfiguration>();
+```
+
+### IAsyncConfigureMarten (feature flags, async services)
+
+When configuration depends on an async service such as Microsoft's Feature Management library, implement `IAsyncConfigureMarten`:
+
+```csharp
+public class FeatureManagementUsingExtension : IAsyncConfigureMarten
+{
+    private readonly IFeatureManager _manager;
+
+    public FeatureManagementUsingExtension(IFeatureManager manager)
+    {
+        _manager = manager;
+    }
+
+    public async ValueTask Configure(StoreOptions options, CancellationToken cancellationToken)
+    {
+        if (await _manager.IsEnabledAsync("Module1"))
+        {
+            options.Events.MapEventType<Module1Event>("module1:event");
+        }
+    }
+}
+```
+
+Register it with:
+
+```csharp
+services.ConfigureMartenWithServices<FeatureManagementUsingExtension>();
+```
+
+## Session configuration
+
+### Lightweight sessions (recommended)
+
+The default `IDocumentSession` registered by `AddMarten()` uses the identity map, which tracks all loaded documents in memory. For most short-lived HTTP request or message handler scopes this is unnecessary overhead. Switch to lightweight sessions globally:
+
+```csharp
+services.AddMarten(opts =>
+    {
+        opts.Connection(connectionString);
+    })
+    .UseLightweightSessions();
+```
+
+### Custom session factory
+
+For full control — different isolation levels, custom loggers, or correlation IDs — implement `ISessionFactory`:
+
+```csharp
+public class CustomSessionFactory : ISessionFactory
+{
+    private readonly IDocumentStore _store;
+
+    public CustomSessionFactory(IDocumentStore store)
+    {
+        _store = store;
+    }
+
+    public IQuerySession QuerySession() => _store.QuerySession();
+
+    public IDocumentSession OpenSession()
+    {
+        return _store.LightweightSession(IsolationLevel.Serializable);
+    }
+}
+```
+
+Register it with `BuildSessionsWith<T>()`:
+
+```csharp
+services.AddMarten(opts => { opts.Connection(connectionString); })
+    .BuildSessionsWith<CustomSessionFactory>();
+```
+
+### Per-scope session factory
+
+When each session needs request-scoped services (such as a correlation ID), register the factory as `Scoped`:
+
+```csharp
+public class ScopedSessionFactory : ISessionFactory
+{
+    private readonly IDocumentStore _store;
+    private readonly ILogger<IDocumentSession> _logger;
+    private readonly ISession _session;
+
+    public ScopedSessionFactory(
+        IDocumentStore store,
+        ILogger<IDocumentSession> logger,
+        ISession session)
+    {
+        _store = store;
+        _logger = logger;
+        _session = session;
+    }
+
+    public IQuerySession QuerySession() => _store.QuerySession();
+
+    public IDocumentSession OpenSession()
+    {
+        var session = _store.LightweightSession();
+        session.Logger = new CorrelatedMartenLogger(_logger, _session);
+        return session;
+    }
+}
+```
+
+```csharp
+services.AddMarten(opts => { opts.Connection(connectionString); })
+    .BuildSessionsWith<ScopedSessionFactory>(ServiceLifetime.Scoped);
+```
+
+## Ancillary stores (multiple databases)
+
+In a modular monolith you can register additional `IDocumentStore` instances that target different databases or schemas. Create a public marker interface and use `AddMartenStore<T>()`:
+
+```csharp
+// Marker interface — must be public and extend IDocumentStore
+public interface IInvoicingStore : IDocumentStore { }
+```
+
+```csharp
+using var host = Host.CreateDefaultBuilder()
+    .ConfigureServices(services =>
+    {
+        services.AddMarten("primary connection string");
+
+        services.AddMartenStore<IInvoicingStore>(opts =>
+            {
+                opts.Connection("invoicing connection string");
+            })
+            .ApplyAllDatabaseChangesOnStartup()
+            .AddAsyncDaemon(DaemonMode.HotCold)
+            .UseLightweightSessions();
+    }).StartAsync();
+```
+
+Inject and use the ancillary store by its marker interface:
+
+```csharp
+public class InvoicingService
+{
+    private readonly IInvoicingStore _store;
+
+    public InvoicingService(IInvoicingStore store)
+    {
+        _store = store;
+    }
+
+    public async Task DoSomethingWithInvoices()
+    {
+        await using var session = _store.LightweightSession();
+        // ...
+    }
+}
+```
+
+## Startup sequence
+
+When `IDocumentStore` is first resolved at runtime, Marten performs these steps in order:
+
+<Steps>
+  <Step title="Resolve StoreOptions">
+    Builds the base `StoreOptions` from the `AddMarten()` lambda or object.
+  </Step>
+  <Step title="Apply IConfigureMarten services">
+    Calls each registered `IConfigureMarten` to layer in additional configuration.
+  </Step>
+  <Step title="Apply IAsyncConfigureMarten services">
+    Awaits each registered `IAsyncConfigureMarten` for async configuration (feature flags, etc.).
+  </Step>
+  <Step title="Detect host environment">
+    Reads `IHostEnvironment` to determine the application assembly and output paths for generated code.
+  </Step>
+  <Step title="Attach initial data">
+    Registers any `IInitialData` services found in the container.
+  </Step>
+  <Step title="Build DocumentStore">
+    Constructs the final `DocumentStore` from the configured `StoreOptions`.
+  </Step>
+</Steps>

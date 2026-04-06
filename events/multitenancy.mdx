@@ -1,0 +1,122 @@
+---
+title: Event Store Multi-Tenancy
+description: Capture events scoped to individual tenants, configure global projections, and query across tenant boundaries.
+---
+
+Marten's event store supports an opt-in multi-tenancy model that captures events scoped to the current tenant. Tenant isolation is applied at the stream level.
+
+## Enabling Multi-Tenancy
+
+Set `TenancyStyle.Conjoined` on the event store options. That's all it takes — events will now be stored with the tenant ID from the active session:
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    opts.Connection("some connection string");
+
+    // And that's all it takes, the events are now multi-tenanted
+    opts.Events.TenancyStyle = TenancyStyle.Conjoined;
+});
+```
+
+With this configuration, every stream and every event row will include the tenant ID from the `IDocumentSession` that performed the write. Queries issued through a tenant-scoped session will automatically be filtered to that tenant's events.
+
+## Global Streams and Projections Within Multi-Tenancy
+
+Marten supports mixing tenanted and global (single-tenanted) streams in a single database. This means you can have an event store with `Conjoined` tenancy but designate specific aggregate types as global — their events are always written and read with the default tenant ID, regardless of the session's active tenant.
+
+### Defining a Global Projection
+
+Here is a simple single-stream projection where each stream's aggregate state should be global:
+
+```csharp
+public class SpecialCounterProjection: SingleStreamProjection<SpecialCounter, Guid>
+{
+    public void Apply(SpecialCounter c, SpecialA _) => c.ACount++;
+    public void Apply(SpecialCounter c, SpecialB _) => c.BCount++;
+    public void Apply(SpecialCounter c, SpecialC _) => c.CCount++;
+    public void Apply(SpecialCounter c, SpecialD _) => c.DCount++;
+}
+```
+
+Alternatively, you can register the event types explicitly, which also helps the async daemon filter efficiently:
+
+```csharp
+public class SpecialCounterProjection2: SingleStreamProjection<SpecialCounter, Guid>
+{
+    public SpecialCounterProjection2()
+    {
+        // This is normally just an optimization for the async daemon,
+        // but as a "global" projection, this also helps Marten
+        // "know" that all events of these types should always be captured
+        // to the default tenant id
+        IncludeType<SpecialA>();
+        IncludeType<SpecialB>();
+        IncludeType<SpecialC>();
+        IncludeType<SpecialD>();
+    }
+
+    public void Apply(SpecialCounter c, SpecialA _) => c.ACount++;
+    public void Apply(SpecialCounter c, SpecialB _) => c.BCount++;
+    public void Apply(SpecialCounter c, SpecialC _) => c.CCount++;
+    public void Apply(SpecialCounter c, SpecialD _) => c.DCount++;
+
+    public override SpecialCounter Evolve(SpecialCounter snapshot, Guid id, IEvent e)
+    {
+        snapshot ??= new SpecialCounter { Id = id };
+        switch (e.Data)
+        {
+            case SpecialA _:
+                snapshot.ACount++;
+                break;
+            case SpecialB _:
+                snapshot.BCount++;
+                break;
+            case SpecialC _:
+                snapshot.CCount++;
+                break;
+            case SpecialD _:
+                snapshot.DCount++;
+                break;
+        }
+
+        return snapshot;
+    }
+}
+```
+
+### Registering a Global Projection
+
+Use `AddGlobalProjection()` instead of `Add()` to register the projection as global:
+
+```csharp
+var builder = Host.CreateApplicationBuilder();
+builder.Services.AddMarten(opts =>
+{
+    opts.Connection(builder.Configuration.GetConnectionString("marten"));
+
+    // The event store has conjoined tenancy...
+    opts.Events.TenancyStyle = TenancyStyle.Conjoined;
+
+    // But we want any events appended to a stream that is related
+    // to a SpecialCounter to be single or global tenanted
+    // And this works with any ProjectionLifecycle
+    opts.Projections.AddGlobalProjection(new SpecialCounterProjection(), ProjectionLifecycle.Inline);
+});
+```
+
+### Behavior and Implications
+
+When a projection is registered as global:
+
+1. Any events appended to a stream with an aggregate type of `SpecialCounter`, or any events of types known to that globally registered projection, will be written with the **default tenant ID**, regardless of the session's active tenant
+2. Marten automatically marks the storage for the aggregate type as single-tenanted
+3. Live, Async, and Inline lifecycles have all been validated with this functionality
+
+<Warning>
+The event types used in a globally applied projection should not be shared with other stream types. Marten "corrects" the tenant ID for all events of these types to the default tenant regardless of how the session was created.
+</Warning>
+
+<Note>
+`AppendOptimistic()` and `AppendPessimistic()` do not currently work with global projection streams. Use `FetchForWriting()` instead, which is the recommended API for CQRS command handlers anyway.
+</Note>

@@ -1,0 +1,72 @@
+---
+title: "Introduction"
+description: "Marten is a .NET library that turns PostgreSQL into a document database and event store, with full ACID guarantees."
+---
+
+## What is Marten?
+
+**Marten is a .NET library for building applications using a [document-oriented database](https://en.wikipedia.org/wiki/Document-oriented_database) approach and [Event Sourcing](https://martinfowler.com/eaaDev/EventSourcing.html).**
+
+Under the hood, Marten is built on top of [PostgreSQL](https://www.postgresql.org/), allowing .NET development teams to use a single, widely-supported database engine as:
+
+- a [document database](/documents/index), storing .NET objects as JSON
+- an [event store](/events/index), capturing business facts as an immutable sequence of events
+
+You keep all the benefits of PostgreSQL — ACID transactions, powerful querying, cloud support from every major provider, and on-premise self-hosting — without running separate infrastructure for documents and events. Marten was made possible by [PostgreSQL's native JSON storage support](https://www.postgresql.org/docs/current/datatype-json.html).
+
+<Tip>
+  Marten works independently within any .NET application framework — ASP.NET Core, Worker Services, console apps, and more. When combined with [Wolverine](https://wolverinefx.net) into the full "Critter Stack," you get a low-ceremony, highly testable, event-driven architecture with messaging included.
+</Tip>
+
+## Main features
+
+<CardGroup cols={2}>
+  <Card title="Document storage" icon="database" href="/documents/index">
+    Store .NET objects as JSON in PostgreSQL. Evolve your data model freely without painful schema migrations on every change.
+  </Card>
+  <Card title="Event store" icon="timeline" href="/events/index">
+    Use PostgreSQL as a full event store for event sourcing. Capture every business fact as an immutable event and replay history at will.
+  </Card>
+  <Card title="LINQ querying" icon="magnifying-glass" href="/documents/querying/index">
+    Filter and project documents using standard .NET LINQ syntax. Full-text search and raw SQL queries are also supported.
+  </Card>
+  <Card title="Projections" icon="chart-bar" href="/events/projections/index">
+    Derive read models from events either inline (same transaction) or asynchronously via the async daemon. Store both events and projections in the same database.
+  </Card>
+  <Card title="Automatic schema management" icon="wrench" href="/schema/migrations">
+    Marten manages the PostgreSQL tables, functions, and indexes it needs. No manual DDL scripts required for day-to-day development.
+  </Card>
+  <Card title="Multi-tenancy" icon="users" href="/configuration/multitenancy">
+    Isolate tenant data using separate databases, separate schemas, or sharded tables — applied consistently to both the document store and the event store.
+  </Card>
+</CardGroup>
+
+The full feature set also includes:
+
+| Feature | Description |
+|---|---|
+| **Strong consistency** | Marten uses PostgreSQL transactions so document updates and event appends commit or roll back together. |
+| **Flexible indexing** | Define GIN, BRIN, or duplicated-column indexes on any JSON path to tune query performance. |
+| **ASP.NET integration** | `AddMarten()` registers all services in `IServiceCollection`; the async daemon and CLI tooling plug into `IHost`. |
+| **Strongly-typed IDs** | Use value-type or record IDs instead of raw `Guid` or `int` for identity. |
+
+## History and origins
+
+Marten was originally built to replace RavenDB inside a large web application that was experiencing stability and performance issues. The project name comes from a quick internet search for "what are the natural predators of ravens?" — which pointed to the [marten](https://en.wikipedia.org/wiki/Marten), a small carnivorous mammal that became the project's codename and mascot.
+
+The project was publicly announced in late 2015 and quickly gained a solid community of .NET developers. Event sourcing support was added soon after and proved especially popular. Marten first went into production in 2016 and has been actively maintained ever since.
+
+<Info>
+  Marten is widely considered the most robust and capable event sourcing solution in the .NET ecosystem. The document database feature set is mature and production-proven across many organizations.
+</Info>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Getting started" icon="rocket" href="/getting-started">
+    Install Marten, register it with your .NET host, and store your first documents in minutes.
+  </Card>
+  <Card title="Tutorials" icon="graduation-cap" href="/tutorials/index">
+    Follow a real-world freight shipping example to learn documents, events, and projections together.
+  </Card>
+</CardGroup>

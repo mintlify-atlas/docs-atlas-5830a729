@@ -1,0 +1,49 @@
+---
+title: "Tutorials"
+description: "Step-by-step tutorials that teach Marten through a real-world freight and delivery management system."
+---
+
+## Building a freight and delivery system
+
+These tutorials introduce Marten through a concrete, real-world scenario: building a freight shipping management system. You will see how to model domain objects as documents, record their lifecycle as events, and derive read models using projections — all within a single PostgreSQL database.
+
+Rather than showing isolated API calls, each tutorial builds on the previous one. By the end you will have a working system that demonstrates when and why to choose documents, events, or a combination of both.
+
+## Why PostgreSQL for documents and events?
+
+Many document databases and event stores run on NoSQL engines like MongoDB or DynamoDB. Marten takes a different approach: it builds both a document store and an event sourcing system **on top of PostgreSQL**.
+
+The key strengths this unlocks:
+
+- **ACID transactions** — events and documents commit or roll back together, giving you reliable, consistent state.
+- **Native JSON support** — PostgreSQL's `jsonb` type stores .NET objects as queryable, indexable JSON without a separate serialization layer.
+- **Relational flexibility** — document-style storage sits alongside traditional relational tables in the same schema when needed.
+- **One database for everything** — no separate infrastructure to operate for documents, events, projections, and messages.
+
+Using Marten gives you the flexibility of NoSQL without leaving the safety of PostgreSQL.
+
+## What you will learn
+
+- How to model real-world domain entities (`Shipment`, `Driver`) as Marten documents
+- How to store, load, and query those documents using LINQ
+- How to record the lifecycle of a shipment as an event stream
+- How to build an event-sourced aggregate using static `Create` and `Apply` methods
+- How to maintain persistent read models using inline and async projections
+
+## Tutorial pages
+
+<CardGroup cols={2}>
+  <Card title="Part 1: Getting started" icon="play" href="/tutorials/getting-started">
+    Set up a local PostgreSQL database, define a `FreightShipment` document, and store and retrieve it using a Marten session.
+  </Card>
+  <Card title="Part 2: Modeling documents" icon="file-lines" href="/tutorials/modeling-documents">
+    Design the `Shipment` and `Driver` domain models, store them as documents, query with LINQ, and add indexes for performance.
+  </Card>
+  <Card title="Part 3: Event-sourced aggregate" icon="arrows-rotate" href="/tutorials/event-sourced-aggregate">
+    Evolve the shipment model to event sourcing. Define an aggregate with static `Apply` methods, use live projections, and set up inline projections for fast reads.
+  </Card>
+</CardGroup>
+
+<Tip>
+  If you are brand new to Marten, start with [Part 1: Getting started](/tutorials/getting-started) to get a working local environment before moving on to the other chapters.
+</Tip>

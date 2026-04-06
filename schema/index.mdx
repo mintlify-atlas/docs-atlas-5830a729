@@ -1,0 +1,102 @@
+---
+title: "Schema Management"
+description: "Understand how Marten creates and manages PostgreSQL schema objects for documents and the event store."
+---
+
+Marten automatically creates and manages the PostgreSQL schema objects it needs — tables, functions, indexes, and sequences — to back your document and event store configuration. All Marten-managed objects are prefixed with `mt_`.
+
+## How Marten maps documents to tables
+
+Each unique document type gets its own table. For example, `User` documents are stored in `mt_doc_user` with these columns:
+
+- `id` — the document identity (type depends on your ID strategy)
+- `data` — the full document serialized as JSONB
+- `mt_last_modified`, `mt_version`, `mt_dotnet_type` — metadata columns
+- Any duplicated or computed columns you configure for indexing
+
+Marten also generates an `upsert` function for each document type to handle insert-or-update atomically.
+
+## Controlling auto-creation
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    // Create missing, update existing, drop+replace if needed
+    opts.AutoCreateSchemaObjects = AutoCreate.All;
+
+    // Create or update — never drop anything
+    opts.AutoCreateSchemaObjects = AutoCreate.CreateOrUpdate;
+
+    // Create missing only — never change existing
+    opts.AutoCreateSchemaObjects = AutoCreate.CreateOnly;
+
+    // Never create or update — throw on mismatch
+    opts.AutoCreateSchemaObjects = AutoCreate.None;
+});
+```
+
+<Tip>
+  Use `AutoCreate.All` in development and `AutoCreate.None` in production with explicit migrations.
+</Tip>
+
+## Overriding the schema name
+
+By default Marten uses the `public` schema. You can change this globally or per document type:
+
+```csharp
+// Global override
+options.DatabaseSchemaName = "myapp";
+
+// Per document type
+options.Schema.For<User>().DatabaseSchemaName("users");
+
+// Event store schema
+options.Events.DatabaseSchemaName = "event_store";
+```
+
+## Creating databases automatically
+
+Marten can create PostgreSQL databases on startup if they don't exist:
+
+```csharp
+builder.Services.AddMarten(options =>
+{
+    options.Connection(applicationConnectionString);
+
+    options.CreateDatabasesForTenants(c =>
+    {
+        c.MaintenanceDatabase(maintenanceConnectionString);
+        c.ForTenant()
+            .CheckAgainstPgDatabase()
+            .WithOwner("postgres")
+            .WithEncoding("UTF-8")
+            .ConnectionLimit(-1);
+    });
+})
+.ApplyAllDatabaseChangesOnStartup();
+```
+
+<Warning>
+  Database creation requires the `CREATEDB` privilege. You also need `ApplyAllDatabaseChangesOnStartup()` or an equivalent startup hook to trigger the creation.
+</Warning>
+
+## Inspect schema state
+
+You can verify your database matches your Marten configuration programmatically:
+
+```csharp
+// Throws if schema doesn't match configuration
+await store.Storage.Database.AssertDatabaseMatchesConfigurationAsync();
+
+// Apply all outstanding changes
+await store.Storage.ApplyAllConfiguredChangesToDatabaseAsync();
+```
+
+<CardGroup cols={2}>
+  <Card title="Schema Migrations" icon="arrow-up-right-dots" href="/schema/migrations">
+    Auto-create modes, exporting SQL scripts, and applying migrations in CI/CD pipelines.
+  </Card>
+  <Card title="Schema Extensions" icon="puzzle-piece" href="/schema/extensions">
+    Add custom PostgreSQL tables, functions, sequences, and extensions to Marten's schema lifecycle.
+  </Card>
+</CardGroup>

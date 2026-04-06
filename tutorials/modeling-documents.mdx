@@ -1,0 +1,150 @@
+---
+title: "Part 2: Modeling Documents"
+description: "Design C# domain models, store them as Marten documents, query with LINQ, and add indexes for performance."
+---
+
+In this chapter we expand the freight system with two domain entities — `Shipment` and `Driver` — and explore Marten's querying and indexing capabilities.
+
+## Learning goals
+
+- Design multiple C# document types
+- Store and upsert documents
+- Query documents using LINQ
+- Add indexes for frequently-queried fields
+
+## Define the domain models
+
+```csharp
+public class Shipment
+{
+    public Guid Id { get; set; }
+    public string Origin { get; set; } = string.Empty;
+    public string Destination { get; set; } = string.Empty;
+    public string Status { get; set; } = "Scheduled";
+    public Guid? AssignedDriverId { get; set; }
+}
+
+public class Driver
+{
+    public Guid Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string LicenseNumber { get; set; } = string.Empty;
+    public bool IsAvailable { get; set; } = true;
+}
+```
+
+Marten creates separate tables for each document type: `mt_doc_shipment` and `mt_doc_driver`. Each table stores the full object as `jsonb`.
+
+## Storing documents
+
+```csharp
+await using var session = store.LightweightSession();
+
+var driver = new Driver
+{
+    Id = Guid.NewGuid(),
+    Name = "Maria Santos",
+    LicenseNumber = "NL-123456",
+    IsAvailable = true
+};
+
+var shipment = new Shipment
+{
+    Id = Guid.NewGuid(),
+    Origin = "Hamburg",
+    Destination = "Chicago",
+    Status = "Scheduled",
+    AssignedDriverId = driver.Id
+};
+
+session.Store(driver);
+session.Store(shipment);
+await session.SaveChangesAsync();
+```
+
+Both documents commit in a single PostgreSQL transaction.
+
+## Querying documents
+
+Use LINQ through `Query<T>()` to filter and sort:
+
+```csharp
+await using var query = store.QuerySession();
+
+// Find all shipments to Chicago
+var toChicago = await query.Query<Shipment>()
+    .Where(s => s.Destination == "Chicago")
+    .ToListAsync();
+
+// Find available drivers
+var available = await query.Query<Driver>()
+    .Where(d => d.IsAvailable)
+    .OrderBy(d => d.Name)
+    .ToListAsync();
+
+// Count shipments by status
+var scheduledCount = await query.Query<Shipment>()
+    .CountAsync(s => s.Status == "Scheduled");
+```
+
+Marten translates LINQ operators into PostgreSQL queries against the `jsonb` column.
+
+## Indexing fields for performance
+
+For fields you query often, create duplicated field indexes. This copies the field value into a separate indexed column:
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    opts.Connection(connectionString);
+
+    opts.Schema.For<Shipment>()
+        .Duplicate(s => s.Destination)
+        .Duplicate(s => s.Status);
+
+    opts.Schema.For<Driver>()
+        .Duplicate(d => d.IsAvailable);
+});
+```
+
+After configuration, Marten adds indexed columns like `destination` and `status` to `mt_doc_shipment`, making queries on those fields use regular B-tree index scans instead of full table scans.
+
+<Tip>
+  Duplicated fields are indexed automatically. Use them for fields that appear in `Where` clauses and have high selectivity (e.g., status, foreign keys, boolean flags).
+</Tip>
+
+## Loading related documents
+
+Marten doesn't have ORM-style relationships, but you can load related documents using their IDs:
+
+```csharp
+var shipment = await session.LoadAsync<Shipment>(shipmentId);
+
+if (shipment.AssignedDriverId.HasValue)
+{
+    var driver = await session.LoadAsync<Driver>(shipment.AssignedDriverId.Value);
+    Console.WriteLine($"Driver: {driver.Name}");
+}
+```
+
+For batch loading, use `LoadManyAsync<T>`:
+
+```csharp
+var driverIds = shipments
+    .Where(s => s.AssignedDriverId.HasValue)
+    .Select(s => s.AssignedDriverId!.Value)
+    .Distinct();
+
+var drivers = await session.LoadManyAsync<Driver>(driverIds.ToArray());
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Part 3: Event-Sourced Aggregate" icon="arrows-rotate" href="/tutorials/event-sourced-aggregate">
+    Evolve the shipment model to capture its full history as an event stream.
+  </Card>
+  <Card title="Querying Documents" icon="magnifying-glass" href="/documents/querying/index">
+    Full reference for LINQ querying, compiled queries, and raw SQL.
+  </Card>
+</CardGroup>

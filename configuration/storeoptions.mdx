@@ -1,0 +1,281 @@
+---
+title: "Store Options"
+description: "Reference for StoreOptions — Marten's root configuration object. Covers connection, schema, auto-migration, serialization, document type registration, policies, and custom attributes."
+---
+
+`StoreOptions` is the root configuration object for every `DocumentStore`. Every fluent builder method — `DocumentStore.For()`, `IServiceCollection.AddMarten()` — ultimately constructs a `StoreOptions` and passes it to the `DocumentStore` constructor.
+
+```csharp
+public static DocumentStore For(Action<StoreOptions> configure)
+{
+    var options = new StoreOptions();
+    configure(options);
+    return new DocumentStore(options);
+}
+```
+
+## Key properties
+
+<AccordionGroup>
+  <Accordion title="Connection">
+    Set the PostgreSQL connection string. This is required before the store can be used:
+
+    ```csharp
+    var store = DocumentStore.For(opts =>
+    {
+        opts.Connection("Host=localhost;Database=myapp;Username=app;Password=secret");
+    });
+    ```
+
+    Alternatively, configure the connection via `NpgsqlDataSource` (preferred for Aspire and Npgsql logging):
+
+    ```csharp
+    services.AddNpgsqlDataSource(connectionString);
+    services.AddMarten().UseNpgsqlDataSource();
+    ```
+  </Accordion>
+
+  <Accordion title="DatabaseSchemaName">
+    Controls which PostgreSQL schema Marten places all generated database objects in. Defaults to `public`.
+
+    ```csharp
+    var store = DocumentStore.For(opts =>
+    {
+        opts.Connection("some connection string");
+        opts.DatabaseSchemaName = "other";
+    });
+    ```
+
+    You can also override the schema per document type:
+
+    ```csharp
+    opts.Schema.For<User>().DatabaseSchemaName("users");
+    ```
+  </Accordion>
+
+  <Accordion title="AutoCreateSchemaObjects">
+    Controls whether Marten automatically creates or updates database schema objects at runtime. The default is `AutoCreate.CreateOrUpdate`, which is convenient during development. For production, set this to `AutoCreate.None` and manage migrations explicitly via the CLI.
+
+    ```csharp
+    opts.AutoCreateSchemaObjects = AutoCreate.CreateOrUpdate; // default
+    opts.AutoCreateSchemaObjects = AutoCreate.CreateOnly;
+    opts.AutoCreateSchemaObjects = AutoCreate.None;           // recommended for production
+    ```
+
+    The `CritterStackDefaults()` helper applies the right value per environment automatically:
+
+    ```csharp
+    services.CritterStackDefaults(x =>
+    {
+        x.Production.ResourceAutoCreate = AutoCreate.None;
+    });
+    ```
+  </Accordion>
+
+  <Accordion title="NameDataLength">
+    PostgreSQL defaults to a maximum object name length of 64 characters (`NAMEDATALEN`). If your database has been configured with a higher value, tell Marten about it to avoid truncation warnings:
+
+    ```csharp
+    var store = DocumentStore.For(_ =>
+    {
+        _.NameDataLength = 100;
+    });
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Document type registration
+
+Marten discovers document types lazily on first use by default. You can also register types explicitly to ensure schema objects are created on startup:
+
+```csharp
+services.AddMarten(opts =>
+{
+    opts.RegisterDocumentType<User>();
+    opts.RegisterDocumentType<Order>();
+    opts.RegisterDocumentType<Product>();
+});
+```
+
+## Schema (MartenRegistry)
+
+The `StoreOptions.Schema` property exposes a `MartenRegistry` — a fluent interface for configuring document mappings. All document-level options (indexes, duplicate fields, schema names, and more) are available here:
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    opts.Connection(connectionString);
+    opts.Schema.For<Organization>().Duplicate(x => x.OtherName);
+    opts.Schema.For<User>().Duplicate(x => x.UserName);
+});
+```
+
+### Custom MartenRegistry
+
+For larger applications, group configuration by domain in dedicated `MartenRegistry` subclasses:
+
+```csharp
+public class OrganizationRegistry : MartenRegistry
+{
+    public OrganizationRegistry()
+    {
+        For<Organization>().Duplicate(x => x.OtherName);
+        For<User>().Duplicate(x => x.UserName);
+    }
+}
+```
+
+Include it when building the store:
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    opts.Schema.For<Organization>().Duplicate(x => x.Name);
+    opts.Schema.Include<OrganizationRegistry>();
+    opts.Connection(connectionString);
+});
+```
+
+## Custom StoreOptions subclass
+
+Creating a subclass of `StoreOptions` is a useful pattern for sharing configuration across multiple applications, test harnesses, or migration tools:
+
+```csharp
+public class MyStoreOptions : StoreOptions
+{
+    public static IDocumentStore ToStore()
+    {
+        return new DocumentStore(new MyStoreOptions());
+    }
+
+    public MyStoreOptions()
+    {
+        Connection(ConnectionSource.ConnectionString);
+
+        Serializer(new JsonNetSerializer { EnumStorage = EnumStorage.AsString });
+
+        Schema.For<User>().Index(x => x.UserName);
+    }
+}
+```
+
+## Document policies
+
+Policies apply a convention across all document types registered in the store. Implement `IDocumentPolicy` and register it via `Policies.OnDocuments<T>()`:
+
+```csharp
+public interface IRequireMultiTenancy { }
+
+public class TenancyPolicy : IDocumentPolicy
+{
+    public void Apply(DocumentMapping mapping)
+    {
+        if (mapping.DocumentType.GetInterfaces().Any(x => x == typeof(IRequireMultiTenancy)))
+        {
+            mapping.TenancyStyle = TenancyStyle.Conjoined;
+        }
+    }
+}
+```
+
+```csharp
+var store = DocumentStore.For(storeOptions =>
+{
+    storeOptions.Policies.OnDocuments<TenancyPolicy>();
+    // ...
+});
+```
+
+For convenience, `Policies.ForAllDocuments()` accepts a configuration lambda instead of a full class:
+
+```csharp
+storeOptions.Policies.ForAllDocuments(m => m.TenancyStyle = TenancyStyle.Conjoined);
+```
+
+Marten ships with several pre-baked policies:
+
+| Policy helper | Effect |
+| ------------- | ------ |
+| `Policies.AllDocumentsAreMultiTenanted()` | Marks every document type as conjoined multi-tenanted |
+| `Policies.AllDocumentsSoftDeleted()` | Enables soft deletes globally |
+| `Policies.AllDocumentsVersioned()` | Enables optimistic concurrency for all types |
+
+## Embedding configuration in document types
+
+Document types can configure their own storage by implementing a static `ConfigureMarten()` method. Marten calls this automatically when building the mapping:
+
+```csharp
+public class ConfiguresItself
+{
+    public Guid Id;
+
+    public static void ConfigureMarten(DocumentMapping mapping)
+    {
+        mapping.Alias = "different";
+    }
+}
+```
+
+Use the generic overload to access strongly-typed expression-based helpers:
+
+```csharp
+public class ConfiguresItselfSpecifically
+{
+    public Guid Id;
+    public string Name;
+
+    public static void ConfigureMarten(DocumentMapping<ConfiguresItselfSpecifically> mapping)
+    {
+        mapping.Duplicate(x => x.Name);
+    }
+}
+```
+
+## Custom attributes
+
+Extend Marten's attribute-based configuration by subclassing `MartenAttribute`:
+
+```csharp
+[AttributeUsage(AttributeTargets.Class)]
+public class GinIndexedAttribute : MartenAttribute
+{
+    public override void Modify(DocumentMapping mapping)
+    {
+        mapping.AddGinIndexToData();
+    }
+}
+```
+
+Place the attribute on a document class and Marten picks it up automatically:
+
+```csharp
+[GinIndexed]
+public class SearchableDocument
+{
+    public Guid Id { get; set; }
+    public string Content { get; set; }
+}
+```
+
+## Configuration precedence
+
+When multiple sources configure the same document type, they are applied in this order (later items take precedence):
+
+<Steps>
+  <Step title="Static ConfigureMarten() method on the document type">
+    Called first; lowest precedence.
+  </Step>
+  <Step title="IDocumentPolicy instances">
+    Applied in registration order across all document types.
+  </Step>
+  <Step title="MartenAttribute decorations">
+    Attributes on the class or its members.
+  </Step>
+  <Step title="Explicit MartenRegistry configuration">
+    Highest precedence; explicit calls to `opts.Schema.For<T>()` win.
+  </Step>
+</Steps>
+
+<Tip>
+While mixing configuration styles is possible, the Marten team recommends picking one approach and sticking with it to avoid confusion.
+</Tip>

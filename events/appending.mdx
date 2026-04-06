@@ -1,0 +1,201 @@
+---
+title: Appending Events
+description: Start new event streams, append to existing ones, and handle concurrent writes with optimistic or exclusive locking.
+---
+
+<Tip>
+For CQRS-style command handlers that append events to an existing stream, the Marten team strongly recommends the `FetchForWriting` API described in the [Querying Events](/events/querying) page. It is used under the hood by the Wolverine [Aggregate Handler Workflow](https://wolverinefx.net/guide/durability/marten/event-sourcing.html) — the simplest possible way to build command handlers with Marten event sourcing today.
+</Tip>
+
+Events in Marten are captured and appended to logical "streams." Marten provides methods to create a new stream with initial events, append to an existing stream, and handle concurrent access protection.
+
+Event data is persisted to two tables:
+
+- `mt_events` — stores the actual event data and metadata
+- `mt_streams` — stores the current state of each event stream, with a foreign key to `mt_events`
+
+## Rich vs. Quick Appends
+
+Before diving into stream operations, know that there are two modes of event appending in Marten:
+
+```csharp
+var builder = Host.CreateApplicationBuilder();
+builder.Services.AddMarten(opts =>
+    {
+        // This is the default Marten behavior from 4.0 on
+        opts.Events.AppendMode = EventAppendMode.Rich;
+
+        // Lighter weight mode that should result in better
+        // performance, but with a loss of available metadata
+        // within inline projections
+        opts.Events.AppendMode = EventAppendMode.Quick;
+    })
+    .UseNpgsqlDataSource();
+```
+
+**Rich mode** (default) performs a two-step append that resolves full event metadata — including version and global sequence numbers — before executing inline projections.
+
+**Quick mode** skips version and sequence metadata resolution for a significant performance gain. Initial load tests show a 40–50% reduction in append time. Quick mode also substantially reduces "event skipping" issues in the async daemon under heavy load.
+
+<Warning>
+When using `Inline` projections with Quick mode, `IEvent.Version` and `IEvent.Sequence` will not be available at projection execution time. Marten can still set the stream version on single-stream projections server-side, but be aware of this limitation.
+</Warning>
+
+If using Quick mode with `SingleStreamProjection` or snapshot-style projections inline, the Marten team recommends implementing the `IRevisioned` interface on your projected aggregate documents.
+
+## Starting a New Stream
+
+You can optionally start a new event stream against a .NET type that marks the kind of stream you're capturing. Marten uses this as metadata for projection routing and optimized rebuilds.
+
+```csharp
+public async Task start_stream_with_guid_stream_identifiers(IDocumentSession session)
+{
+    var joined = new MembersJoined { Members = new[] { "Rand", "Matt", "Perrin", "Thom" } };
+    var departed = new MembersDeparted { Members = new[] { "Thom" } };
+
+    // Let Marten assign a new Stream Id, and mark the stream with an aggregate type
+    // 'Quest'
+    var streamId1 = session.Events.StartStream<Quest>(joined, departed).Id;
+
+    // Or pass the aggregate type in without generics
+    var streamId2 = session.Events.StartStream(typeof(Quest), joined, departed);
+
+    // Or instead, you tell Marten what the stream id should be
+    var userDefinedStreamId = Guid.NewGuid();
+    session.Events.StartStream<Quest>(userDefinedStreamId, joined, departed);
+
+    // Or pass the aggregate type in without generics
+    session.Events.StartStream(typeof(Quest), userDefinedStreamId, joined, departed);
+
+    // Or forget about the aggregate type whatsoever
+    var streamId4 = session.Events.StartStream(joined, departed);
+
+    // Or start with a known stream id and no aggregate type
+    session.Events.StartStream(userDefinedStreamId, joined, departed);
+
+    // And persist the new stream of course
+    await session.SaveChangesAsync();
+}
+```
+
+<Note>
+`StartStream` checks for an existing stream and throws `ExistingStreamIdCollisionException` if a matching stream already exists. For string-based stream keys, see the [Event Store Overview](/events/index).
+</Note>
+
+## Appending to an Existing Stream
+
+Use `IEventStore.Append()` to add events to a stream that already exists:
+
+```csharp
+var joined = new MembersJoined { Members = new[] { "Rand", "Matt", "Perrin", "Thom" } };
+var departed = new MembersDeparted { Members = new[] { "Thom" } };
+
+session.Events.Append(id, joined, departed);
+
+await session.SaveChangesAsync();
+```
+
+<Tip>
+`Append()` will create a new stream for the stream id if it does not already exist at the time `SaveChangesAsync()` is called.
+</Tip>
+
+## Mandatory Stream Types
+
+By default Marten allows you to start streams without a stream type marker. If you want to enforce stricter usage — which enables optimized projection rebuilds and better async daemon performance — you can require the type marker:
+
+```csharp
+var builder = Host.CreateApplicationBuilder();
+builder.Services.AddMarten(opts =>
+{
+    opts.Connection(builder.Configuration.GetConnectionString("marten"));
+
+    // Force users to supply a stream type on StartStream, and disallow
+    // appending events if the stream does not already exist
+    opts.Events.UseMandatoryStreamTypeDeclaration = true;
+});
+```
+
+When enabled:
+
+- `StartStream()` overloads without a stream type will throw `StreamTypeMissingException`
+- Appending to a non-existent stream will throw `NonExistentStreamException`
+
+<Warning>
+Use this flag on new development work or when adopting the optimized projection rebuilds introduced in Marten 7.30. Be aware of the breaking consequences before enabling it on an existing system.
+</Warning>
+
+## Optimistic Concurrency
+
+### Optimistic Versioned Append
+
+`AppendOptimistic()` looks up the current stream version and uses it as a concurrency guard. Any concurrent write that changes the version between your lookup and your `SaveChangesAsync()` call will be detected and rejected:
+
+```csharp
+public async Task append_optimistic(IDocumentSession session, Guid streamId, object[] events)
+{
+    // This is doing data access, so it's an async method
+    await session.Events.AppendOptimistic(streamId, events);
+
+    // Assume that there is other work happening right here...
+
+    await session.SaveChangesAsync();
+}
+```
+
+<Tip>
+This only helps you detect changes between calling `AppendOptimistic()` and `SaveChangesAsync()`. For longer-running workflows, consider `AppendExclusive()` or `FetchForWriting()`.
+</Tip>
+
+### Serialized (Exclusive) Access
+
+`AppendExclusive()` acquires a database lock on the stream until the session is saved or disposed, effectively serializing access to a single stream:
+
+```csharp
+public async Task append_exclusive(IDocumentSession session, Guid streamId)
+{
+    // You *could* pass in events here too, but doing this establishes a transaction
+    // lock on the stream.
+    await session.Events.AppendExclusive(streamId);
+
+    var events = determineNewEvents(streamId);
+
+    // The next call can just be Append()
+    session.Events.Append(streamId, events);
+
+    // This will commit the unit of work and release the
+    // lock on the event stream
+    await session.SaveChangesAsync();
+}
+```
+
+## Tombstone Events
+
+Failed transactions leave gaps in the event sequence, which can interfere with the async daemon's ability to safely process projections. Marten V4 introduced **tombstone events** — placeholder rows written with the sequence numbers from failed transactions — to close those gaps.
+
+If you see event rows of type `"tombstone"` in your database, they represent failed transactions (from concurrency violations, transient network issues, timeouts, etc.).
+
+It is safe to delete tombstone events from your database:
+
+- At any time if you do not use asynchronous projections or the async daemon
+- Where the `seq_id` value is less than the async daemon's high water mark
+
+You can check the high water mark programmatically:
+
+```csharp
+public static async Task ShowDaemonDiagnostics(IDocumentStore store)
+{
+    // This will tell you the current progress of each known projection shard
+    // according to the latest recorded mark in the database
+    var allProgress = await store.Advanced.AllProjectionProgress();
+    foreach (var state in allProgress) Console.WriteLine($"{state.ShardName} is at {state.Sequence}");
+
+    // This will allow you to retrieve some basic statistics about the event store
+    var stats = await store.Advanced.FetchEventStoreStatistics();
+    Console.WriteLine($"The event store highest sequence is {stats.EventSequenceNumber}");
+
+    // This will let you fetch the current shard state of a single projection shard,
+    // but in this case we're looking for the daemon high water mark
+    var daemonHighWaterMark = await store.Advanced.ProjectionProgressFor(new ShardName(ShardState.HighWaterMark));
+    Console.WriteLine($"The daemon high water sequence mark is {daemonHighWaterMark}");
+}
+```

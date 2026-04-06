@@ -1,0 +1,219 @@
+---
+title: "Testing with Marten"
+description: "Integration testing patterns for Marten using xUnit, Alba, and Marten's built-in test harness base classes."
+---
+
+Marten is designed to be integration-tested against a real PostgreSQL database. This page covers the recommended patterns for writing reliable, fast integration tests.
+
+## PostgreSQL with Docker
+
+The recommended way to run PostgreSQL for tests is with Docker Compose:
+
+```yaml docker-compose.yml
+version: '3'
+services:
+  postgresql:
+    image: "postgres:latest"
+    ports:
+      - "5433:5432"
+    environment:
+      - POSTGRES_DATABASE=postgres
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+```
+
+Start it before running tests:
+
+```bash
+docker compose up -d
+```
+
+## Testing with Alba (ASP.NET Core)
+
+[Alba](https://jasperfx.github.io/alba/) is a library for testing ASP.NET Core applications end-to-end. Use it to spin up your full application and run HTTP-level integration tests.
+
+<Warning>
+  When writing integration tests, you must enable host auto-start in your test setup, otherwise creating the test server will fail to bootstrap:
+
+  ```csharp
+  JasperFxEnvironment.AutoStartHost = true;
+  ```
+</Warning>
+
+<Steps>
+  <Step title="Install Alba">
+    ```bash
+    dotnet add package Alba
+    ```
+  </Step>
+  <Step title="Create an AppFixture">
+    ```csharp
+    public class AppFixture : IAsyncLifetime
+    {
+        private string SchemaName { get; } =
+            "sch" + Guid.NewGuid().ToString().Replace("-", string.Empty);
+
+        public IAlbaHost Host { get; private set; }
+
+        public async Task InitializeAsync()
+        {
+            Host = await AlbaHost.For<Program>(b =>
+            {
+                b.ConfigureServices((context, services) =>
+                {
+                    // Run async daemons in Solo mode for faster test startup
+                    services.MartenDaemonModeIsSolo();
+
+                    services.Configure<MartenSettings>(s =>
+                    {
+                        s.SchemaName = SchemaName;
+                    });
+                });
+            });
+        }
+
+        public async Task DisposeAsync()
+        {
+            await Host.DisposeAsync();
+        }
+    }
+    ```
+  </Step>
+  <Step title="Share the fixture across tests">
+    ```csharp
+    [Collection("integration")]
+    public class MyTests : IClassFixture<AppFixture>
+    {
+        private readonly AppFixture _fixture;
+
+        public MyTests(AppFixture fixture)
+        {
+            _fixture = fixture;
+        }
+
+        [Fact]
+        public async Task can_store_and_load_user()
+        {
+            await _fixture.Host.Scenario(async s =>
+            {
+                s.Post.Json(new CreateUserRequest("Alice", "Smith")).ToUrl("/user");
+                s.StatusCodeShouldBe(200);
+            });
+        }
+    }
+    ```
+  </Step>
+</Steps>
+
+## Using Marten directly in tests
+
+For tests that work directly with `IDocumentStore` or `IDocumentSession`, open a session directly:
+
+```csharp
+public class DocumentTests : IAsyncLifetime
+{
+    private IDocumentStore _store;
+    private IDocumentSession _session;
+
+    public async Task InitializeAsync()
+    {
+        _store = DocumentStore.For(opts =>
+        {
+            opts.Connection("Host=localhost;Port=5433;Database=postgres;Username=postgres;Password=postgres");
+            opts.AutoCreateSchemaObjects = AutoCreate.All;
+        });
+
+        _session = _store.LightweightSession();
+    }
+
+    public async Task DisposeAsync()
+    {
+        _session.Dispose();
+        await _store.Advanced.Clean.DeleteAllDocumentsAsync();
+        _store.Dispose();
+    }
+
+    [Fact]
+    public async Task stores_and_loads_document()
+    {
+        var user = new User { FirstName = "Alice", LastName = "Smith" };
+        _session.Store(user);
+        await _session.SaveChangesAsync();
+
+        var loaded = await _session.LoadAsync<User>(user.Id);
+        loaded.FirstName.ShouldBe("Alice");
+    }
+}
+```
+
+## Logging SQL output in tests
+
+Pipe Marten's SQL commands to xUnit test output for easier debugging:
+
+```csharp
+theSession.Logger = new TestOutputMartenLogger(_output);
+```
+
+`TestOutputMartenLogger` is available in `Marten.Testing` (add `Marten.Testing` NuGet or reference via source).
+
+## Isolating tests
+
+<AccordionGroup>
+  <Accordion title="Delete all data between tests">
+    ```csharp
+    // Delete all documents (keeps schema)
+    await store.Advanced.Clean.DeleteAllDocumentsAsync();
+
+    // Delete documents of a specific type
+    await store.Advanced.Clean.DeleteDocumentsByTypeAsync(typeof(User));
+
+    // Wipe all Marten schema objects and data
+    await store.Advanced.Clean.CompletelyRemoveAllAsync();
+    ```
+  </Accordion>
+  <Accordion title="Use isolated schemas per test class">
+    Give each test class its own schema name to run in complete isolation:
+
+    ```csharp
+    var schemaName = "test_" + Guid.NewGuid().ToString("N");
+
+    var store = DocumentStore.For(opts =>
+    {
+        opts.Connection(connectionString);
+        opts.DatabaseSchemaName = schemaName;
+        opts.AutoCreateSchemaObjects = AutoCreate.All;
+    });
+    ```
+  </Accordion>
+  <Accordion title="Wait for non-stale projections in async tests">
+    When testing async projections, wait for the daemon to catch up before asserting:
+
+    ```csharp
+    await _host.WaitForNonStaleProjectionDataAsync(15.Seconds());
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Testing event projections
+
+```csharp
+[Fact]
+public async Task trip_projection_is_updated_after_events()
+{
+    var tripId = Guid.NewGuid();
+
+    await using var session = _store.LightweightSession();
+    session.Events.StartStream<Trip>(tripId,
+        new TripStarted { At = DateTimeOffset.UtcNow },
+        new DistanceTraveled { Distance = 100 });
+    await session.SaveChangesAsync();
+
+    // For inline projections, the read model is already updated
+    var trip = await session.LoadAsync<Trip>(tripId);
+    trip.TotalDistance.ShouldBe(100);
+}
+```
+
+<Note>
+  For async projections, call `WaitForNonStaleProjectionDataAsync()` before asserting on the projected read model. For inline projections, data is immediately consistent after `SaveChangesAsync()`.
+</Note>

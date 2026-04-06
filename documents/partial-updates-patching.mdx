@@ -1,0 +1,371 @@
+---
+title: "Partial Updates & Patching"
+description: "Marten's native patching API updates specific fields within persisted JSONB documents using pure PostgreSQL PL/pgSQL — no round-trip deserialization required."
+---
+
+Patching JSON means modifying specific parts of a stored document without loading, deserializing, mutating, and re-serializing the entire object. Marten's patching API generates efficient PostgreSQL SQL that operates directly on the `data` JSONB column.
+
+## Overview
+
+Starting with Marten v7, native patching is available in the core library using pure PostgreSQL PL/pgSQL and JSON operators. The earlier PLv8 plugin (`Marten.PLv8`) is deprecated — migrate by changing `using Marten.PLv8.Patching;` to `using Marten.Patching;`. The API is the same.
+
+Add the namespace to use patching:
+
+```csharp
+using Marten.Patching;
+```
+
+Patching never requires you to load the document into memory first. Instead, Marten queues a patch operation in the session's unit of work and sends a single SQL statement to PostgreSQL on `SaveChangesAsync()`.
+
+The supported operations are:
+
+- Set a field or property value
+- Initialize a new field or property
+- Duplicate a field to one or more destinations
+- Increment a numeric value
+- Append an element to a collection
+- Insert an element at a specific position in a collection
+- Remove an element from a collection
+- Rename a field or property
+- Delete a field or property
+
+## Patch by id or where clause
+
+All patch operations target either a specific document by id or a set of documents matching a LINQ expression.
+
+```csharp
+// Patch a single document by id
+theSession.Patch<Target>(target.Id).Set(x => x.Number, 10);
+
+// Patch all documents matching a where clause
+theSession.Patch<Target>(x => x.Color == Colors.Blue).Set(x => x.Number, 2);
+```
+
+Properties accessed in patch expressions can be deep accessors like `x => x.Inner.Color`.
+
+## Set a field or property
+
+`Set()` overwrites the value of a field or property in the persisted JSON:
+
+```csharp
+[Fact]
+public async Task set_an_immediate_property_by_id()
+{
+    var target = Target.Random(true);
+    target.Number = 5;
+
+    theSession.Store(target);
+    await theSession.SaveChangesAsync();
+
+    theSession.Patch<Target>(target.Id).Set(x => x.Number, 10);
+    await theSession.SaveChangesAsync();
+
+    using (var query = theStore.QuerySession())
+    {
+        (await query.LoadAsync<Target>(target.Id)).Number.ShouldBe(10);
+    }
+}
+```
+
+### Initialize a new field
+
+To set a value on a field that does not yet exist in the stored JSON (for example, after adding a property to a class):
+
+```csharp
+const string where = "(data ->> 'UpdatedAt') is null";
+(await theSession.QueryAsync<Target>(where)).Count.ShouldBe(3);
+theSession.Patch<Target>(new WhereFragment(where)).Set("UpdatedAt", DateTime.UtcNow);
+await theSession.SaveChangesAsync();
+
+using (var query = theStore.QuerySession())
+{
+    (await query.QueryAsync<Target>(where)).Count.ShouldBe(0);
+}
+```
+
+## Duplicate a field
+
+`Duplicate()` copies a value from one property to one or more other properties in the same document:
+
+```csharp
+var target = Target.Random();
+target.AnotherString = null;
+theSession.Store(target);
+await theSession.SaveChangesAsync();
+
+theSession.Patch<Target>(target.Id).Duplicate(t => t.String, t => t.AnotherString);
+await theSession.SaveChangesAsync();
+
+using (var query = theStore.QuerySession())
+{
+    var result = await query.LoadAsync<Target>(target.Id);
+    result.AnotherString.ShouldBe(target.String);
+}
+```
+
+Copy to multiple destinations at once:
+
+```csharp
+theSession.Patch<Target>(target.Id).Duplicate(t => t.String,
+    t => t.StringField,
+    t => t.Inner.String,
+    t => t.Inner.AnotherString);
+```
+
+Null or absent parent objects in the destination path are initialized automatically.
+
+## Increment a numeric value
+
+`Increment()` adds a value to an existing numeric field. The default increment is 1:
+
+```csharp
+[Fact]
+public async Task increment_for_int()
+{
+    var target = Target.Random();
+    target.Number = 6;
+
+    theSession.Store(target);
+    await theSession.SaveChangesAsync();
+
+    theSession.Patch<Target>(target.Id).Increment(x => x.Number);
+    await theSession.SaveChangesAsync();
+
+    await using var query = theStore.QuerySession();
+    (await query.LoadAsync<Target>(target.Id)).Number.ShouldBe(7);
+}
+```
+
+With an explicit increment (works for `int`, `long`, `double`, `float`, `decimal`):
+
+```csharp
+[Fact]
+public async Task increment_for_int_with_explicit_increment_from_dictionary()
+{
+    var target = Target.Random();
+    target.NumberByKey["whatever"] = 6;
+
+    theSession.Store(target);
+    await theSession.SaveChangesAsync();
+
+    theSession.Patch<Target>(target.Id).Increment(x => x.NumberByKey["whatever"], 3);
+    await theSession.SaveChangesAsync();
+
+    using (var query = theStore.QuerySession())
+    {
+        (await query.LoadAsync<Target>(target.Id)).NumberByKey["whatever"].ShouldBe(9);
+    }
+}
+```
+
+## Append to a collection
+
+`Append()` adds an element to the end of a child array or list:
+
+```csharp
+[Fact]
+public async Task append_complex_element()
+{
+    var target = Target.Random(true);
+    var initialCount = target.Children.Length;
+
+    var child = Target.Random();
+
+    theSession.Store(target);
+    await theSession.SaveChangesAsync();
+
+    theSession.Patch<Target>(target.Id).Append(x => x.Children, child);
+    await theSession.SaveChangesAsync();
+
+    using (var query = theStore.QuerySession())
+    {
+        var target2 = await query.LoadAsync<Target>(target.Id);
+        target2.Children.Length.ShouldBe(initialCount + 1);
+        target2.Children.Last().Id.ShouldBe(child.Id);
+    }
+}
+```
+
+Use `AppendIfNotExists()` to treat the collection as a set — the element is only appended if it is not already present.
+
+<Warning>
+Because patching compares against the underlying serialized JSON, `DateTime` and `DateTimeOffset` comparisons can miss due to precision differences. Use numeric or string identifiers for collection elements when possible.
+</Warning>
+
+## Insert into a collection
+
+`Insert()` adds an element at a specified index (default is 0, the beginning of the collection):
+
+```csharp
+[Fact]
+public async Task insert_first_complex_element()
+{
+    var target = Target.Random(true);
+    var initialCount = target.Children.Length;
+
+    var child = Target.Random();
+
+    theSession.Store(target);
+    await theSession.SaveChangesAsync();
+
+    theSession.Patch<Target>(target.Id).Insert(x => x.Children, child);
+    await theSession.SaveChangesAsync();
+
+    using (var query = theStore.QuerySession())
+    {
+        var target2 = await query.LoadAsync<Target>(target.Id);
+        target2.Children.Length.ShouldBe(initialCount + 1);
+    }
+}
+```
+
+Use `InsertIfNotExists()` to insert only if the element at the target index is not already present.
+
+## Remove from a collection
+
+`Remove()` removes an element from a child collection by value:
+
+```csharp
+[Fact]
+public async Task remove_primitive_element()
+{
+    var random = new Random();
+    var target = Target.Random();
+    target.NumberArray = new[] { random.Next(0, 10), random.Next(0, 10), random.Next(0, 10) };
+    target.NumberArray = target.NumberArray.Distinct().ToArray();
+
+    var initialCount = target.NumberArray.Length;
+    var child = target.NumberArray[random.Next(0, initialCount)];
+
+    theSession.Store(target);
+    await theSession.SaveChangesAsync();
+
+    theSession.Patch<Target>(target.Id).Remove(x => x.NumberArray, child);
+    await theSession.SaveChangesAsync();
+
+    using (var query = theStore.QuerySession())
+    {
+        var target2 = await query.LoadAsync<Target>(target.Id);
+        target2.NumberArray.Length.ShouldBe(initialCount - 1);
+    }
+}
+```
+
+Removing complex objects (matching is done on all fields):
+
+```csharp
+[Fact]
+public async Task remove_complex_element()
+{
+    var target = Target.Random(true);
+    var initialCount = target.Children.Length;
+
+    var random = new Random();
+    var child = target.Children[random.Next(0, initialCount)];
+
+    theSession.Store(target);
+    await theSession.SaveChangesAsync();
+
+    theSession.Patch<Target>(target.Id).Remove(x => x.Children, child);
+    await theSession.SaveChangesAsync();
+
+    using (var query = theStore.QuerySession())
+    {
+        var target2 = await query.LoadAsync<Target>(target.Id);
+        target2.Children.Length.ShouldBe(initialCount - 1);
+        target2.Children.ShouldNotContain(t => t.Id == child.Id);
+    }
+}
+```
+
+To remove all occurrences of a repeated value, pass `RemoveAction.RemoveAll`:
+
+```csharp
+theSession.Patch<Target>(target.Id).Remove(x => x.NumberArray, child, RemoveAction.RemoveAll);
+```
+
+## Rename a field
+
+Use `Rename()` to move a stored value from an old field name to a new name. This supports structural document migrations without rewriting all records:
+
+```csharp
+[Fact]
+public async Task rename_deep_prop()
+{
+    var target = Target.Random(true);
+    target.Inner.String = "Foo";
+    target.Inner.AnotherString = "Bar";
+
+    theSession.Store(target);
+    await theSession.SaveChangesAsync();
+
+    theSession.Patch<Target>(target.Id).Rename("String", x => x.Inner.AnotherString);
+    await theSession.SaveChangesAsync();
+
+    using (var query = theStore.QuerySession())
+    {
+        var target2 = await query.LoadAsync<Target>(target.Id);
+        target2.Inner.AnotherString.ShouldBe("Foo");
+        target2.Inner.String.ShouldBeNull();
+    }
+}
+```
+
+## Delete a field
+
+`Delete()` removes a property from the stored JSON. Use this to clean up fields that no longer exist on the .NET type:
+
+```csharp
+// Delete by property name string (for fields removed from the class)
+theSession.Patch<Target>(target.Id).Delete("String");
+
+// Delete a nested property by string name with a parent path expression
+theSession.Patch<Target>(target.Id).Delete("String", t => t.Inner);
+
+// Delete a current property using a lambda expression
+theSession.Patch<Target>(target.Id).Delete(t => t.Inner);
+```
+
+Delete a property from many documents at once using a raw SQL where fragment:
+
+```csharp
+const string where = "(data ->> 'String') is not null";
+(await theSession.QueryAsync<Target>(where)).Count.ShouldBe(15);
+theSession.Patch<Target>(new WhereFragment(where)).Delete("String");
+await theSession.SaveChangesAsync();
+
+using (var query = theStore.QuerySession())
+{
+    (await query.QueryAsync<Target>(where)).Count(t => t.String != null).ShouldBe(0);
+}
+```
+
+## Chaining multiple patch operations
+
+Multiple patch operations can be chained in a single fluent call. This is more efficient than separate calls because Marten sends a single SQL statement for the entire chain:
+
+```csharp
+[Fact]
+public async Task able_to_chain_patch_operations()
+{
+    var target = Target.Random(true);
+    target.Number = 5;
+
+    theSession.Store(target);
+    await theSession.SaveChangesAsync();
+
+    theSession.Patch<Target>(target.Id)
+        .Set(x => x.Number, 10)
+        .Increment(x => x.Number, 10);
+    await theSession.SaveChangesAsync();
+
+    using (var query = theStore.QuerySession())
+    {
+        (await query.LoadAsync<Target>(target.Id)).Number.ShouldBe(20);
+    }
+}
+```
+
+<Note>
+The PLV8-based API (prior to Marten v7) supported only one patch operation per database call. The native API supports chaining arbitrarily many operations in a single call.
+</Note>

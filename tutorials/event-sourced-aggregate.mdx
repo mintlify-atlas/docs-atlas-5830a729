@@ -1,0 +1,156 @@
+---
+title: "Part 3: Event-Sourced Aggregate"
+description: "Evolve the freight shipment model to event sourcing using Marten's aggregate conventions and inline projections."
+---
+
+Now that we have a document-based model, let's evolve to **event sourcing**. Instead of overwriting the shipment document on every change, we record each state change as an immutable event. The current state of a shipment is then derived by replaying those events.
+
+## Define the events
+
+Each state transition in the shipment lifecycle becomes an event class:
+
+```csharp
+public record ShipmentScheduled(
+    Guid ShipmentId, string Origin, string Destination, DateTimeOffset ScheduledAt);
+
+public record ShipmentPickedUp(Guid ShipmentId, DateTimeOffset PickedUpAt);
+
+public record ShipmentDelivered(Guid ShipmentId, DateTimeOffset DeliveredAt);
+
+public record ShipmentCancelled(Guid ShipmentId, string Reason, DateTimeOffset CancelledAt);
+```
+
+## Define the aggregate with static Apply methods
+
+Marten uses a convention of static `Create` and `Apply` methods to build aggregates from events:
+
+```csharp
+public class FreightShipment
+{
+    public Guid Id { get; set; }
+    public string Origin { get; set; } = string.Empty;
+    public string Destination { get; set; } = string.Empty;
+    public string Status { get; set; } = string.Empty;
+    public DateTimeOffset? PickedUpAt { get; set; }
+    public DateTimeOffset? DeliveredAt { get; set; }
+    public DateTimeOffset? CancelledAt { get; set; }
+
+    // Called by Marten to initialize the aggregate from the first event
+    public static FreightShipment Create(ShipmentScheduled e) => new FreightShipment
+    {
+        Id = e.ShipmentId,
+        Origin = e.Origin,
+        Destination = e.Destination,
+        Status = "Scheduled"
+    };
+
+    // Called for each subsequent event to update state
+    public static FreightShipment Apply(ShipmentPickedUp e, FreightShipment current)
+    {
+        current.Status = "PickedUp";
+        current.PickedUpAt = e.PickedUpAt;
+        return current;
+    }
+
+    public static FreightShipment Apply(ShipmentDelivered e, FreightShipment current)
+    {
+        current.Status = "Delivered";
+        current.DeliveredAt = e.DeliveredAt;
+        return current;
+    }
+
+    public static FreightShipment Apply(ShipmentCancelled e, FreightShipment current)
+    {
+        current.Status = "Cancelled";
+        current.CancelledAt = e.CancelledAt;
+        return current;
+    }
+}
+```
+
+<Note>
+  Static `Create` initializes the aggregate from the first event. Static `Apply` methods are called by Marten's projection engine for each subsequent event, by matching the event type parameter.
+</Note>
+
+## Append events to a stream
+
+```csharp
+await using var session = store.LightweightSession();
+
+var shipmentId = Guid.NewGuid();
+
+session.Events.StartStream<FreightShipment>(
+    shipmentId,
+    new ShipmentScheduled(shipmentId, "Rotterdam", "Chicago", DateTimeOffset.UtcNow));
+
+await session.SaveChangesAsync();
+
+// Later, when picked up
+session.Events.Append(shipmentId,
+    new ShipmentPickedUp(shipmentId, DateTimeOffset.UtcNow));
+await session.SaveChangesAsync();
+```
+
+## Live aggregation
+
+Load and aggregate the stream on demand without persisting a read model:
+
+```csharp
+await using var query = store.QuerySession();
+
+var shipment = await query.Events.AggregateStreamAsync<FreightShipment>(shipmentId);
+
+Console.WriteLine($"Status: {shipment.Status}");
+Console.WriteLine($"Picked up: {shipment.PickedUpAt}");
+```
+
+Marten fetches all events for the stream and calls your `Create`/`Apply` methods in sequence. This is a **live projection** — computed on demand, not persisted.
+
+## Inline projections (persisted read model)
+
+For frequently-read dashboards and APIs, register the aggregate as an inline projection so Marten maintains a persistent read document in the same transaction as event appending:
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    opts.Connection(connectionString);
+
+    // Register FreightShipment as a single-stream inline projection
+    opts.Projections.Snapshot<FreightShipment>(SnapshotLifecycle.Inline);
+});
+```
+
+Now after appending events, you can load the shipment like a normal document:
+
+```csharp
+await using var session = store.LightweightSession();
+
+session.Events.Append(shipmentId,
+    new ShipmentDelivered(shipmentId, DateTimeOffset.UtcNow));
+await session.SaveChangesAsync();
+
+// The read model is already updated — no replay needed
+var shipment = await session.LoadAsync<FreightShipment>(shipmentId);
+Console.WriteLine($"Delivered: {shipment.DeliveredAt}");
+```
+
+<Tip>
+  Use **inline projections** when you need strong consistency between events and read models. Use **async projections** (via the Async Daemon) for high-throughput scenarios where eventual consistency is acceptable.
+</Tip>
+
+## Summary
+
+| Approach | When to use |
+|---|---|
+| Live aggregation (`AggregateStreamAsync`) | Ad-hoc queries, low read frequency, full audit trail needed |
+| Inline projection (`SnapshotLifecycle.Inline`) | Frequent reads, strong consistency required |
+| Async projection (Async Daemon) | High write throughput, eventual consistency acceptable |
+
+<CardGroup cols={2}>
+  <Card title="Projections Overview" icon="layer-group" href="/events/projections/index">
+    Full reference for projection types, lifecycles, and configuration.
+  </Card>
+  <Card title="Async Daemon" icon="bolt" href="/events/projections/async-daemon">
+    Background processing for high-throughput async projection scenarios.
+  </Card>
+</CardGroup>

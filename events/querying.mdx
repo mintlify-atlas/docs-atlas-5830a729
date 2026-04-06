@@ -1,0 +1,258 @@
+---
+title: Querying Event and Stream Data
+description: Fetch event streams, load individual events, inspect stream state, and query raw event data with LINQ.
+---
+
+## Fetching Events for a Stream
+
+Retrieve all events for a single stream — optionally up to a specific version or timestamp — with `FetchStreamAsync()`:
+
+```csharp
+public async Task load_event_stream(IDocumentSession session, Guid streamId)
+{
+    // Fetch *all* of the events for this stream
+    var events1 = await session.Events.FetchStreamAsync(streamId);
+
+    // Fetch the events for this stream up to and including version 5
+    var events2 = await session.Events.FetchStreamAsync(streamId, 5);
+
+    // Fetch the events for this stream at this time yesterday
+    var events3 = await session.Events
+        .FetchStreamAsync(streamId, timestamp: DateTime.UtcNow.AddDays(-1));
+}
+```
+
+The result is a `List<IEvent>` where each element is a strongly-typed `Event<T>` wrapper exposing the full event metadata interface:
+
+```csharp
+public interface IEvent
+{
+    /// <summary>
+    ///     Unique identifier for the event. Uses a sequential Guid
+    /// </summary>
+    Guid Id { get; set; }
+
+    /// <summary>
+    ///     The version of the stream this event reflects. The place in the stream.
+    /// </summary>
+    long Version { get; set; }
+
+    /// <summary>
+    ///     The sequential order of this event in the entire event store
+    /// </summary>
+    long Sequence { get; set; }
+
+    /// <summary>
+    ///     The actual event data body
+    /// </summary>
+    object Data { get; }
+
+    /// <summary>
+    ///     If using Guid's for the stream identity, this will
+    ///     refer to the Stream's Id, otherwise it will always be Guid.Empty
+    /// </summary>
+    Guid StreamId { get; set; }
+
+    /// <summary>
+    ///     If using strings as the stream identifier, this will refer
+    ///     to the containing Stream's Id
+    /// </summary>
+    string? StreamKey { get; set; }
+
+    /// <summary>
+    ///     The UTC time that this event was originally captured
+    /// </summary>
+    DateTimeOffset Timestamp { get; set; }
+
+    /// <summary>
+    ///     If using multi-tenancy by tenant id
+    /// </summary>
+    string TenantId { get; set; }
+
+    /// <summary>
+    ///     The .Net type of the event body
+    /// </summary>
+    Type EventType { get; }
+
+    /// <summary>
+    ///     Marten's type alias string for the Event type
+    /// </summary>
+    string EventTypeName { get; set; }
+
+    /// <summary>
+    ///     Marten's string representation of the event type
+    ///     in assembly qualified name
+    /// </summary>
+    string DotNetTypeName { get; set; }
+
+    /// <summary>
+    ///     Optional metadata describing the causation id
+    /// </summary>
+    string? CausationId { get; set; }
+
+    /// <summary>
+    ///     Optional metadata describing the correlation id
+    /// </summary>
+    string? CorrelationId { get; set; }
+
+    /// <summary>
+    ///     Optional user defined metadata values. This may be null.
+    /// </summary>
+    Dictionary<string, object>? Headers { get; set; }
+
+    /// <summary>
+    ///     Has this event been archived and no longer applicable
+    ///     to projected views
+    /// </summary>
+    bool IsArchived { get; set; }
+
+    /// <summary>
+    ///     Marten's name for the aggregate type that will be persisted
+    ///     to the streams table. This will only be available when running
+    ///     within the Async Daemon
+    /// </summary>
+    public string? AggregateTypeName { get; set; }
+
+    /// <summary>
+    ///     Set an optional user defined metadata value by key
+    /// </summary>
+    void SetHeader(string key, object value);
+
+    /// <summary>
+    ///     Get an optional user defined metadata value by key
+    /// </summary>
+    object? GetHeader(string key);
+}
+```
+
+## Stream State
+
+If you only need to check the current version and aggregate type of a stream — without loading all the event data — use `FetchStreamStateAsync()`:
+
+```csharp
+public class fetching_stream_state: IntegrationContext
+{
+    private Guid theStreamId;
+
+    protected override Task fixtureSetup()
+    {
+        var joined = new MembersJoined { Members = new[] { "Rand", "Matt", "Perrin", "Thom" } };
+        var departed = new MembersDeparted { Members = new[] { "Thom" } };
+
+        theStreamId = theSession.Events.StartStream<Quest>(joined, departed).Id;
+        return theSession.SaveChangesAsync();
+    }
+
+    public async Task can_fetch_the_stream_version_and_aggregate_type()
+    {
+        var state = await theSession.Events.FetchStreamStateAsync(theStreamId);
+
+        state.ShouldNotBeNull();
+        state.Id.ShouldBe(theStreamId);
+        state.Version.ShouldBe(2);
+        state.AggregateType.ShouldBe(typeof(Quest));
+        state.LastTimestamp.ShouldNotBe(DateTimeOffset.MinValue);
+        state.Created.ShouldNotBe(DateTimeOffset.MinValue);
+    }
+
+    public async Task can_fetch_the_stream_version_through_batch_query()
+    {
+        var batch = theSession.CreateBatchQuery();
+
+        var stateTask = batch.Events.FetchStreamState(theStreamId);
+
+        await batch.Execute();
+
+        var state = await stateTask;
+
+        state.Id.ShouldBe(theStreamId);
+        state.Version.ShouldBe(2);
+        state.AggregateType.ShouldBe(typeof(Quest));
+        state.LastTimestamp.ShouldNotBe(DateTimeOffset.MinValue);
+    }
+}
+```
+
+`StreamState` also exposes `Created` (when the stream was first written) and `LastTimestamp` (when the stream was last updated).
+
+## Loading a Single Event by ID
+
+Fetch a specific event by its unique `Guid` ID:
+
+```csharp
+public async Task load_a_single_event_asynchronously(IDocumentSession session, Guid eventId)
+{
+    // If you know what the event type is already
+    var event1 = await session.Events.LoadAsync<MembersJoined>(eventId);
+
+    // If you do not know what the event type is
+    var event2 = await session.Events.LoadAsync(eventId);
+}
+```
+
+## Querying Directly Against Event Data
+
+<Warning>
+Direct LINQ queries against event data scan the entire `mt_events` table. Use these for diagnostics or troubleshooting rather than primary application queries. Prefer projection views for routine reads.
+</Warning>
+
+### Query by Event Type
+
+Use `QueryRawEventDataOnly<T>()` to issue LINQ queries scoped to a specific event type:
+
+```csharp
+public async Task can_query_against_event_type()
+{
+    theSession.Events.StartStream<Quest>(joined1, departed1);
+    theSession.Events.StartStream<Quest>(joined2, departed2);
+
+    await theSession.SaveChangesAsync();
+
+    theSession.Events.QueryRawEventDataOnly<MembersJoined>().Count().ShouldBe(2);
+    theSession.Events.QueryRawEventDataOnly<MembersJoined>().ToArray().SelectMany(x => x.Members).Distinct()
+        .OrderBy(x => x)
+        .ShouldHaveTheSameElementsAs("Egwene", "Matt", "Nynaeve", "Perrin", "Rand", "Thom");
+
+    theSession.Events.QueryRawEventDataOnly<MembersDeparted>()
+        .Single(x => x.Members.Contains("Matt")).Id.ShouldBe(departed2.Id);
+}
+```
+
+### Query All Raw Events
+
+Use `QueryAllRawEvents()` for full LINQ queries against the `IEvent` interface across all event types:
+
+```csharp
+public void example_of_querying_for_event_data(IDocumentSession session, Guid stream)
+{
+    var events = session.Events.QueryAllRawEvents()
+        .Where(x => x.StreamId == stream)
+        .OrderBy(x => x.Sequence)
+        .ToList();
+}
+```
+
+This allows filtering by any property of the `IEvent` interface — including `StreamId`, `Timestamp`, `TenantId`, `Sequence`, and more.
+
+### Filter by Multiple Event Types
+
+Use `EventTypesAre()` inside a `Where()` clause to limit results to specific event types in a single query:
+
+```csharp
+var raw = await theSession.Events.QueryAllRawEvents()
+    .Where(x => x.EventTypesAre(typeof(CEvent), typeof(DEvent)))
+    .ToListAsync();
+```
+
+## Aggregating Stream State
+
+For read-side aggregation of stream state, see the options below:
+
+<CardGroup cols={2}>
+  <Card title="Projections Overview" href="/events/projections/index" icon="layer-group">
+    Build persisted read models from events using inline, async, or live projection lifecycles.
+  </Card>
+  <Card title="Async Daemon" href="/events/projections/async-daemon" icon="bolt">
+    Background projection processing engine for building and rebuilding projections at scale.
+  </Card>
+</CardGroup>

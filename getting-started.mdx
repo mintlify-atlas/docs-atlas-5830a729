@@ -1,0 +1,186 @@
+---
+title: "Getting Started"
+description: "Install Marten, register it with your .NET host, connect to PostgreSQL, and store your first documents."
+---
+
+<Steps>
+
+<Step title="Install the NuGet package">
+
+Add Marten to your project using your preferred package manager:
+
+<CodeGroup>
+
+```bash .NET CLI
+dotnet add package Marten
+```
+
+```powershell Package Manager
+PM> Install-Package Marten
+```
+
+```bash Paket
+dotnet paket add Marten
+```
+
+</CodeGroup>
+
+</Step>
+
+<Step title="Register Marten with your .NET host">
+
+In your application startup, call `AddMarten()` to register Marten's services with the `IServiceCollection`:
+
+```csharp Program.cs
+// This is the absolute, simplest way to integrate Marten into your
+// .NET application with Marten's default configuration
+builder.Services.AddMarten(options =>
+{
+    // Establish the connection string to your Marten database
+    options.Connection(builder.Configuration.GetConnectionString("Marten")!);
+
+    // If you want the Marten controlled PostgreSQL objects
+    // in a different schema other than "public"
+    options.DatabaseSchemaName = "other";
+
+    // There are of course, plenty of other options...
+})
+
+// This is recommended in new development projects
+.UseLightweightSessions()
+
+// If you're using Aspire, use this option *instead* of specifying a connection
+// string to Marten
+.UseNpgsqlDataSource();
+```
+
+<Tip>
+  `IDocumentSession` and `IQuerySession` are registered with `Scoped` lifetime. Inject a session directly into your controllers or endpoint handlers. `IDocumentStore` is registered as a `Singleton`, but you'll rarely need it directly.
+</Tip>
+
+See [Bootstrapping with HostBuilder](/configuration/hostbuilder) for the full set of configuration options.
+
+</Step>
+
+<Step title="Set up PostgreSQL">
+
+You need a running PostgreSQL instance. For local development, the fastest path is Docker:
+
+```yaml docker-compose.yml
+services:
+  postgresql:
+    image: postgres:latest
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_DB: marten_testing
+```
+
+Start the container:
+
+```bash
+docker compose up -d
+```
+
+Then add the connection string to your configuration:
+
+```json appsettings.Development.json
+{
+  "ConnectionStrings": {
+    "Marten": "Host=localhost;Port=5432;Database=marten_testing;Username=postgres;Password=postgres"
+  }
+}
+```
+
+<Info>
+  Marten uses the [Npgsql](https://www.npgsql.org) library to talk to PostgreSQL. See the [Npgsql connection string documentation](https://www.npgsql.org/doc/connection-string-parameters.html) for the full list of parameters.
+</Info>
+
+Make sure the database user has `CREATE TABLE` and `CREATE FUNCTION` rights if you want Marten to manage schema objects automatically at development time.
+
+</Step>
+
+<Step title="Define a document type">
+
+Any plain C# class with an `Id` property can be a Marten document. No base class or attributes are required:
+
+```csharp User.cs
+public class User
+{
+    public Guid Id { get; set; }
+    public required string FirstName { get; set; }
+    public required string LastName { get; set; }
+
+    public bool Internal { get; set; }
+}
+```
+
+Marten will store instances of this class as JSON rows in a PostgreSQL table it creates automatically. For more details on identity conventions, see [Storing Documents](/documents/storing).
+
+</Step>
+
+<Step title="Store and query documents">
+
+Inject `IDocumentSession` to store, update, and query documents. Inject `IQuerySession` when you only need to read:
+
+```csharp Program.cs
+// Inject a session for querying, loading, and updating documents
+app.MapPost("/user",
+    async (CreateUserRequest create,
+    [FromServices] IDocumentSession session) =>
+{
+    var user = new User {
+        FirstName = create.FirstName,
+        LastName = create.LastName,
+        Internal = create.Internal
+    };
+    session.Store(user);
+
+    // Commit all outstanding changes in one database transaction
+    await session.SaveChangesAsync();
+});
+
+app.MapGet("/users",
+    async (bool internalOnly, [FromServices] IDocumentSession session, CancellationToken ct) =>
+{
+    return await session.Query<User>()
+        .Where(x => x.Internal == internalOnly)
+        .ToListAsync(ct);
+});
+
+// Use IQuerySession when you only need to read — it's lighter weight
+app.MapGet("/user/{id:guid}",
+    async (Guid id, [FromServices] IQuerySession session, CancellationToken ct) =>
+{
+    return await session.LoadAsync<User>(id, ct);
+});
+```
+
+`session.Store()` stages the document for saving. `SaveChangesAsync()` commits everything in the session as a single PostgreSQL transaction.
+
+For more querying capabilities, see [Document querying](/documents/querying/index).
+
+</Step>
+
+</Steps>
+
+## Working with events
+
+The event store is available on the same `IDocumentSession`. See the [Event Store quickstart](/events/quickstart) for an end-to-end walkthrough of appending and reading events, and the [tutorials](/tutorials/index) for a step-by-step example using event sourcing in a real domain.
+
+## Creating a standalone store
+
+If you need Marten outside of the generic host — for example in a console tool, a test harness, or a legacy application — use `DocumentStore.For()` directly:
+
+```csharp
+var store = DocumentStore
+    .For("host=localhost;database=marten_testing;password=mypassword;username=someuser");
+```
+
+You can also pass an `Action<StoreOptions>` overload to `DocumentStore.For()` for richer configuration. The full list of options mirrors what is available through `AddMarten()`.
+
+<Note>
+  The complete ASP.NET Core sample project used in this guide is [available in the Marten repository](https://github.com/JasperFx/marten/tree/master/src/AspNetCoreWithMarten).
+</Note>

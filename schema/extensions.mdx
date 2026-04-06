@@ -1,0 +1,124 @@
+---
+title: "Schema Extensions"
+description: "Add custom PostgreSQL tables, functions, sequences, and extensions that plug into Marten's schema management lifecycle."
+---
+
+Marten lets you add custom PostgreSQL schema objects — tables, functions, sequences, and extensions — that are managed alongside Marten's own schema objects. These are applied when you run `ApplyAllConfiguredChangesToDatabaseAsync()` or the `db-apply` CLI command.
+
+## Using `ExtendedSchemaObjects`
+
+The simplest approach is to add Weasel schema objects directly to `StorageFeatures.ExtendedSchemaObjects`:
+
+### Custom table
+
+```csharp
+StoreOptions(opts =>
+{
+    opts.RegisterDocumentType<Target>();
+
+    var table = new Table("myapp.names");
+    table.AddColumn<string>("name").AsPrimaryKey();
+
+    opts.Storage.ExtendedSchemaObjects.Add(table);
+});
+
+await theStore.Storage.ApplyAllConfiguredChangesToDatabaseAsync();
+```
+
+### Custom function
+
+```csharp
+StoreOptions(opts =>
+{
+    opts.RegisterDocumentType<Target>();
+
+    // A ternary operator similar to SQL Server's IIF
+    var function = new Function(new PostgresqlObjectName("public", "iif"), @"
+create or replace function iif(
+condition boolean,
+true_result anyelement,
+false_result anyelement
+) returns anyelement as $f$
+select case when condition then true_result else false_result end
+$f$  language sql immutable;
+");
+
+    opts.Storage.ExtendedSchemaObjects.Add(function);
+});
+```
+
+### Custom sequence
+
+```csharp
+StoreOptions(opts =>
+{
+    opts.RegisterDocumentType<Target>();
+
+    var sequence = new Sequence("banana_seq");
+    opts.Storage.ExtendedSchemaObjects.Add(sequence);
+});
+```
+
+### PostgreSQL extension
+
+```csharp
+StoreOptions(opts =>
+{
+    opts.RegisterDocumentType<Target>();
+
+    // Enable the unaccent extension (ships with PostgreSQL)
+    var extension = new Extension("unaccent");
+    opts.Storage.ExtendedSchemaObjects.Add(extension);
+});
+```
+
+## Using `IFeatureSchema` for complex extensions
+
+For more complex scenarios — multiple related objects managed as a feature — implement `FeatureSchemaBase` from Weasel:
+
+```csharp
+public class FakeStorage : FeatureSchemaBase
+{
+    private readonly StoreOptions _options;
+
+    public FakeStorage(StoreOptions options)
+        : base("fake", options.Advanced.Migrator)
+    {
+        _options = options;
+    }
+
+    protected override IEnumerable<ISchemaObject> schemaObjects()
+    {
+        var table = new Table(
+            new PostgresqlObjectName(_options.DatabaseSchemaName, "mt_fake_table"));
+        table.AddColumn("name", "varchar");
+
+        yield return table;
+    }
+}
+```
+
+Register the feature with:
+
+```csharp
+var store = DocumentStore.For(_ =>
+{
+    // Marten passes the current StoreOptions to the constructor
+    _.Storage.Add<FakeStorage>();
+
+    // Or pass an already-constructed instance
+    _.Storage.Add(new FakeStorage(_));
+});
+```
+
+<Warning>
+  Schema extensions are applied automatically for single-schema and known-tenant-database configurations. For multi-tenancy with dynamically discovered tenant databases, you must apply schema changes manually. See [Multi-Tenancy Configuration](/configuration/multitenancy).
+</Warning>
+
+## Required NuGet packages
+
+The `Table`, `Function`, `Sequence`, and `Extension` classes come from the [Weasel.Postgresql](https://www.nuget.org/packages/Weasel.Postgresql/) library, which is a transitive dependency of Marten. You can reference Weasel directly if needed:
+
+```bash
+dotnet add package Weasel.Postgresql
+```

@@ -1,0 +1,184 @@
+---
+title: "Schema Migrations"
+description: "Keep your PostgreSQL schema in sync with your Marten configuration using auto-create modes, CLI tooling, and programmatic migration APIs."
+---
+
+Marten needs matching schema objects in PostgreSQL for every document type, event store, and custom feature you configure. This page covers how to manage that schema — from permissive development modes all the way to locked-down production deployments.
+
+<Note>
+All schema migration APIs are asynchronous as of Marten V4. All the functionality described here is also available across multiple databases in a [multi-tenancy per database](/configuration/multitenancy) setup.
+</Note>
+
+## Auto-create modes
+
+During development you can configure Marten to manage the database schema automatically via `StoreOptions.AutoCreateSchemaObjects`. There are four modes:
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    // Drop and recreate objects that cannot be patched in-place.
+    // Use during development only — may cause data loss.
+    opts.AutoCreateSchemaObjects = AutoCreate.All;
+
+    // Create missing objects and update existing ones. Never drops anything.
+    // Safe for CI databases and staging environments.
+    opts.AutoCreateSchemaObjects = AutoCreate.CreateOrUpdate;
+
+    // Create missing objects on first use, but never alter existing ones.
+    opts.AutoCreateSchemaObjects = AutoCreate.CreateOnly;
+
+    // Do nothing. Throw an exception if a schema object is out of date.
+    // Recommended for production.
+    opts.AutoCreateSchemaObjects = AutoCreate.None;
+});
+```
+
+<Tip>
+Use `AutoCreate.All` in local development, `AutoCreate.CreateOrUpdate` in CI/staging, and `AutoCreate.None` in production with explicit migrations.
+</Tip>
+
+When Marten first uses a document type it compares the live database table to what the configuration requires. If a new searchable column is needed, Marten adds the column and back-fills data from the JSONB `data` column. This back-fill can be expensive on large tables, so plan accordingly.
+
+## Running migrations with the CLI
+
+The Marten CLI is the recommended way to apply migrations. Add the CLI package and register types up front so Marten knows the full schema shape before comparing:
+
+```csharp
+using var store = DocumentStore.For(_ =>
+{
+    // Tell Marten about every document type so it can diff the schema
+    _.Schema.For<User>();
+    _.Schema.For<Order>();
+
+    // Activate the event store
+    _.Events.AddEventType(typeof(OrderPlaced));
+});
+```
+
+### Apply outstanding changes
+
+```bash
+dotnet run -- db-apply
+```
+
+This is equivalent to calling `store.Storage.ApplyAllConfiguredChangesToDatabaseAsync()` in code.
+
+### Assert the database matches configuration
+
+```bash
+dotnet run -- db-assert
+```
+
+Exits with a non-zero code and lists missing DDL changes if the database does not match. Use this as an environment test in your deployment pipeline.
+
+### Export a migration script
+
+```bash
+dotnet run -- db-patch 1.initial.sql
+```
+
+Writes `1.initial.sql` (the forward migration) and `1.initial.drop.sql` (the rollback) to disk. The script covers:
+
+1. Missing database schemas
+2. Document tables, upsert functions, and configured indexes (including new/changed columns)
+3. JavaScript transforms
+4. The HiLo sequence table
+5. Event store schema objects
+
+## Programmatic migration APIs
+
+You can drive all migration operations from code when the CLI is not suitable.
+
+### Write a migration file
+
+```csharp
+// Writes 1.initial.sql and 1.initial.drop.sql
+await store.Storage.Database.WriteMigrationFileAsync("1.initial.sql");
+```
+
+### Apply all changes programmatically
+
+```csharp
+await store.Storage.ApplyAllConfiguredChangesToDatabaseAsync();
+```
+
+### Assert the database is up to date
+
+```csharp
+// Throws an exception listing all missing DDL if the database is out of sync
+await store.Storage.Database.AssertDatabaseMatchesConfigurationAsync();
+```
+
+### Apply changes on application startup
+
+Marten V5+ can apply all outstanding migrations during `IHost` startup using a hosted service:
+
+```csharp
+services.AddMarten(opts =>
+    {
+        opts.Connection(connectionString);
+        opts.DatabaseSchemaName = "myapp";
+        opts.RegisterDocumentType<User>();
+    })
+    .ApplyAllDatabaseChangesOnStartup();
+```
+
+<Warning>
+`.ApplyAllDatabaseChangesOnStartup()` takes an advisory lock while applying changes. If multiple instances start simultaneously, only one will run the migration. All others wait. This is safe but may slow startup in highly concurrent deployments.
+</Warning>
+
+## Export the full creation DDL
+
+When you need the complete schema as a single SQL file — for example, to seed a new environment from scratch — use:
+
+```csharp
+// Single file with all DDL
+await store.Storage.WriteCreationScriptToFile("my_database.sql");
+
+// One file per document type, written to a directory
+await store.Storage.WriteScriptsByType("sql/");
+
+// Return the DDL as a string
+var sql = store.Storage.ToDatabaseScript();
+```
+
+A generated script for a simple `User` and `Company` store looks like:
+
+```sql
+CREATE TABLE mt_doc_user (
+    id        uuid CONSTRAINT pk_mt_doc_user PRIMARY KEY,
+    data      jsonb NOT NULL,
+    user_name varchar
+);
+
+CREATE OR REPLACE FUNCTION mt_upsert_user(docId uuid, doc JSONB, arg_user_name varchar)
+RETURNS VOID AS $$
+BEGIN
+  INSERT INTO mt_doc_user VALUES (docId, doc, arg_user_name)
+    ON CONFLICT ON CONSTRAINT pk_mt_doc_user
+    DO UPDATE SET data = doc, user_name = arg_user_name;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TABLE mt_doc_company (
+    id   uuid CONSTRAINT pk_mt_doc_company PRIMARY KEY,
+    data jsonb NOT NULL
+);
+```
+
+## Migration-safe deployment strategies
+
+<AccordionGroup>
+  <Accordion title="Blue/green deployments">
+    Use `AutoCreate.None` in production. Before cutting traffic over to the new version, run `db-assert` to confirm the schema matches, then `db-apply` (or execute the exported DDL script) to migrate. The `db-assert` step acts as a gate: deployment fails fast if the schema is not ready.
+  </Accordion>
+  <Accordion title="CI/CD pipeline with grate">
+    Export a migration script with `db-patch` as part of your build. Feed the resulting `.sql` file into [grate](https://grate-devs.github.io/grate/) (or Flyway/Liquibase) to version-control your database migrations alongside your code.
+  </Accordion>
+  <Accordion title="Startup-time migration">
+    Call `.ApplyAllDatabaseChangesOnStartup()` when you own the database and want zero-friction deployments. Marten serialises migration across instances using an advisory lock, so this is safe for containerised scale-out as long as startup latency is acceptable.
+  </Accordion>
+  <Accordion title="DBA-controlled environments">
+    Use `AutoCreate.None` and `WriteMigrationFileAsync` or `WriteCreationScriptToFile` to hand SQL files to your DBA. After they apply the script, `db-assert` confirms the database is in the expected state before the application starts accepting traffic.
+  </Accordion>
+</AccordionGroup>

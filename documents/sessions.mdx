@@ -1,0 +1,302 @@
+---
+title: "Sessions"
+description: "IDocumentStore creates typed sessions for reading and writing documents. Choose between lightweight, identity-map, and dirty-tracking sessions depending on your consistency and performance needs."
+---
+
+`IDocumentStore` is the root of all Marten usage, but most day-to-day code works through one of the session types the store creates. Sessions manage the database connection, transaction boundary, and unit of work for a logical scope — typically a web request, message handler, or background task.
+
+## Session types at a glance
+
+| Creation method | Read/Write | Identity map | Dirty checking |
+|-----------------|-----------|--------------|---------------|
+| `store.QuerySession()` | Read only | No | No |
+| `store.QuerySessionAsync()` | Read only | No | No |
+| `store.LightweightSession()` | Read/Write | No | No |
+| `store.LightweightSerializableSessionAsync()` | Read/Write | No | No |
+| `store.IdentitySession()` | Read/Write | Yes | No |
+| `store.IdentitySerializableSessionAsync()` | Read/Write | Yes | No |
+| `store.DirtyTrackedSession()` | Read/Write | Yes | Yes |
+| `store.DirtyTrackedSerializableSessionAsync()` | Read/Write | Yes | Yes |
+| `store.OpenSession()` | Read/Write | Yes | No |
+| `store.OpenSerializableSessionAsync()` | Read/Write | Yes | No |
+
+<Tip>
+For most read/write operations, `LightweightSession` gives the best performance because it skips identity map bookkeeping and change tracking. Use `QuerySession` for strictly read-only access.
+</Tip>
+
+## Read-only QuerySession
+
+`QuerySession` is optimized for reading. In ASP.NET Core applications, you can inject `IQuerySession` directly:
+
+```csharp
+public class GetIssueController : ControllerBase
+{
+    private readonly IQuerySession _session;
+
+    public GetIssueController(IQuerySession session)
+    {
+        _session = session;
+    }
+
+    [HttpGet("/issue/{issueId}")]
+    public Task<Issue> Get(Guid issueId)
+    {
+        return _session.LoadAsync<Issue>(issueId);
+    }
+
+    [HttpGet("/issue/fast/{issueId}")]
+    public Task GetFast(Guid issueId)
+    {
+        return _session.Json.WriteById<Issue>(issueId, HttpContext);
+    }
+}
+```
+
+Opening directly from `IDocumentStore`:
+
+```csharp
+using var store = DocumentStore.For(opts =>
+{
+    opts.Connection("some connection string");
+});
+
+await using var session = store.QuerySession();
+
+var badIssues = await session.Query<Issue>()
+    .Where(x => x.Tags.Contains("bad"))
+    .ToListAsync();
+```
+
+## Lightweight session (recommended for writes)
+
+`LightweightSession` is the standard read/write session. It does not maintain an identity map, so the same document loaded twice returns two separate object instances. This is fine for the common case where you load a document, mutate it, and save it within the same session:
+
+```csharp
+await using var session = store.LightweightSession();
+var user = new User { FirstName = "Jeremy", LastName = "Miller" };
+
+// Manually add the new user to the unit of work
+session.Store(user);
+
+var existing = session.Query<User>().Single(x => x.FirstName == "Max");
+existing.Internal = false;
+
+// Manually mark an existing user as changed
+session.Store(existing);
+
+// Mark a document as deleted
+session.Delete<User>(Guid.NewGuid());
+
+// Flush all pending changes to the database in a single transaction
+await session.SaveChangesAsync();
+```
+
+## Identity map session
+
+The `IdentitySession` caches documents loaded by id or LINQ query, so loading the same document identity twice within a session returns the same object reference. This is valuable when multiple parts of a web request may need the same logical document:
+
+```csharp
+var user = new User { FirstName = "Tamba", LastName = "Hali" };
+await theStore.BulkInsertAsync(new[] { user });
+
+// Open a session with identity map enabled
+using var session = theStore.IdentitySession();
+
+// Both calls return the same object reference
+(await session.LoadAsync<User>(user.Id))
+    .ShouldBeSameAs(await session.LoadAsync<User>(user.Id));
+```
+
+<Note>
+Documents loaded by user-supplied SQL (via `IQuerySession.Query<T>(sql)`) bypass the identity map. Only documents loaded by id or LINQ are tracked.
+</Note>
+
+### Ejecting documents from the session
+
+To remove a specific document from the identity map and unit of work:
+
+```csharp
+var target1 = Target.Random();
+var target2 = Target.Random();
+
+using (var session = theStore.IdentitySession())
+{
+    session.Store(target1, target2);
+
+    // Both documents are in the identity map
+    (await session.LoadAsync<Target>(target1.Id)).ShouldBeSameAs(target1);
+    (await session.LoadAsync<Target>(target2.Id)).ShouldBeSameAs(target2);
+
+    // Eject the 2nd document from the session
+    session.Eject(target2);
+
+    // target2 is no longer tracked or in the identity map
+    (await session.LoadAsync<Target>(target2.Id)).ShouldBeNull();
+
+    await session.SaveChangesAsync();
+}
+
+using (var session = theStore.QuerySession())
+{
+    // target2 was ejected before SaveChangesAsync, so it was never persisted
+    (await session.LoadAsync<Target>(target2.Id)).ShouldBeNull();
+}
+```
+
+To discard all pending operations (but not the identity map cache):
+
+```csharp
+theSession.Store(Target.Random());
+theSession.Insert(Target.Random());
+theSession.Update(Target.Random());
+
+theSession.PendingChanges.Operations().Any().ShouldBeTrue();
+
+theSession.EjectAllPendingChanges();
+
+theSession.PendingChanges.Operations().Any().ShouldBeFalse();
+```
+
+## Dirty tracking session
+
+`DirtyTrackedSession` detects changes to any document loaded during the session. When `SaveChangesAsync()` is called, Marten compares the current JSON representation against the original and automatically queues updates for any document that has changed — without requiring explicit `Store()` calls:
+
+```csharp
+await using var session = store.DirtyTrackedSession();
+var user = new User { FirstName = "Jeremy", LastName = "Miller" };
+
+// New document still requires explicit Store()
+session.Store(user);
+
+var existing = session.Query<User>().Single(x => x.FirstName == "Max");
+
+// Mutate without calling Store()
+existing.Internal = false;
+
+// Marten detects the change automatically
+session.Delete<User>(Guid.NewGuid());
+
+await session.SaveChangesAsync();
+```
+
+<Warning>
+Dirty tracking carries memory and CPU overhead because Marten retains the original JSON and performs a node-by-node diff at save time. Avoid it in code paths that load many documents.
+</Warning>
+
+## Unit of work and SaveChangesAsync
+
+All changes queued on an `IDocumentSession` — stores, inserts, updates, deletes, patches — are batched into a single ADO.NET call when `SaveChangesAsync()` is called. This is significantly faster than issuing one call per operation.
+
+```csharp
+// Accessing IDocumentSession.PendingChanges lets you inspect
+// what operations are queued before committing
+theSession.PendingChanges.Operations().Any();
+
+// Commit all queued operations in one database round-trip
+await theSession.SaveChangesAsync();
+```
+
+<Note>
+`IDocumentSession` is Marten's unit of work. Nothing is written to the database until `SaveChangesAsync()` is called.
+</Note>
+
+## Connection handling
+
+By default (Marten 7+), connections are opened immediately before each operation and returned to the Npgsql pool right after. This allows safe concurrent reads through lightweight or query sessions across multiple threads.
+
+### Serializable transactions
+
+For saga patterns or other scenarios requiring serializable isolation, use the async session factory that opens a connection and starts the transaction immediately:
+
+```csharp
+public class MySagaState
+{
+    public Guid Id { get; set; }
+}
+
+public async Task execute_saga_serializable(IDocumentStore store, Guid sagaId, CancellationToken ct)
+{
+    // Opens connection and starts a serializable transaction immediately
+    await using var session = await store.LightweightSerializableSessionAsync(ct);
+    var state = await session.LoadAsync<MySagaState>(sagaId, ct);
+
+    // do some work against the saga
+
+    await session.SaveChangesAsync(ct);
+}
+```
+
+For other isolation levels:
+
+```csharp
+public async Task execute_saga(IDocumentStore store, Guid sagaId, CancellationToken ct)
+{
+    // Snapshot isolation
+    await using var session = store.LightweightSession(IsolationLevel.Snapshot);
+    var state = await session.LoadAsync<MySagaState>(sagaId, ct);
+
+    await session.SaveChangesAsync(ct);
+}
+```
+
+### Explicit transaction boundaries
+
+If you need to make explicit commits (e.g., when combining Marten with Dapper), you can start a transaction manually:
+
+```csharp
+public static async Task explicit_transactions(IDocumentSession session)
+{
+    // Synchronous — avoid mixing with async code
+    session.BeginTransaction();
+
+    // Preferred in async code
+    await session.BeginTransactionAsync(CancellationToken.None);
+}
+```
+
+<Warning>
+When using explicit transactions, always dispose the session to release the underlying connection back to the pool.
+</Warning>
+
+### Enlisting in existing transactions
+
+Marten can enlist in an existing `NpgsqlConnection`, `NpgsqlTransaction`, or `TransactionScope`:
+
+```csharp
+// Use an existing connection; Marten still controls transaction lifecycle
+var session1 = store.LightweightSession(SessionOptions.ForConnection(connection));
+
+// Enlist in an existing Npgsql transaction
+var session3 = store.LightweightSession(SessionOptions.ForTransaction(transaction));
+
+// Enlist in the current ambient TransactionScope
+using var scope = new TransactionScope();
+var session4 = store.LightweightSession(SessionOptions.ForCurrentTransaction());
+```
+
+<Warning>
+Marten cannot evaluate database migrations within a session enrolled in a `TransactionScope`. Apply database changes upfront if you use ambient transactions.
+</Warning>
+
+## Command timeouts
+
+Override the command timeout for a specific session:
+
+```csharp
+public void ConfigureCommandTimeout(IDocumentStore store)
+{
+    // Sets command timeout to 60 seconds for this session (default is 30)
+    using (var session = store.LightweightSession(new SessionOptions { Timeout = 60 }))
+    {
+    }
+}
+```
+
+## Session listeners
+
+Attach `IDocumentSessionListener` implementations to a session to intercept before/after save events, useful for logging or publishing domain events. See [Diagnostics and Instrumentation](/diagnostics) for the full listener API.
+
+```csharp
+// Listeners are added per-session
+session.Listeners.Add(myListener);
+```

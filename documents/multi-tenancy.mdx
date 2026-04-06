@@ -1,0 +1,278 @@
+---
+title: "Document Multi-Tenancy"
+description: "Marten supports data isolation between tenants through conjoined tenancy (tenant_id column), table partitioning, and separate databases. Configure per-document or globally via policies."
+---
+
+Marten supports multi-tenancy to provide data isolation between tenants — groups of users whose data must not be visible to each other. Marten implements this at the logical level by associating each record with a tenant identifier, and at the infrastructure level via optional table partitioning or separate databases.
+
+By default, Marten operates in single-tenancy mode (`TenancyStyle.Single`).
+
+## Tenancy styles
+
+| Style | Description |
+|-------|-------------|
+| `TenancyStyle.Single` | No multi-tenancy (default) |
+| `TenancyStyle.Conjoined` | Tenant ID stored as a column on each shared table |
+| `TenancyStyle.Separate` | Each tenant gets its own database or schema |
+
+## Scoping sessions to a tenant
+
+Pass a tenant identifier when opening a session. All reads and writes through that session are automatically scoped to the tenant:
+
+```csharp
+// Write documents for tenant "tenant1"
+using (var session = store.LightweightSession("tenant1"))
+{
+    session.Store(new User { UserName = "Bill" });
+    session.Store(new User { UserName = "Lindsey" });
+    await session.SaveChangesAsync();
+}
+```
+
+Read operations respect the same tenant scope:
+
+```csharp
+// When you query from the "tenant1" session, you only see tenant1 data
+using (var query = store.QuerySession("tenant1"))
+{
+    query.Query<User>()
+        .Select(x => x.UserName)
+        .ToList()
+        .ShouldHaveTheSameElementsAs("Bill", "Lindsey");
+}
+```
+
+## Querying across tenants
+
+Marten automatically adds a `tenant_id` filter to LINQ queries when the document type is configured as multi-tenanted and a tenant-scoped session is in use. To query across multiple tenants or bypass tenant filtering, use the LINQ extension methods:
+
+```csharp
+// Query data for a selected list of tenants
+var actual = await query.Query<Target>()
+    .Where(x => x.TenantIsOneOf("Green", "Red") && x.Flag)
+    .OrderBy(x => x.Id)
+    .Select(x => x.Id)
+    .ToListAsync();
+
+// Query data across all tenants
+var actual = query.Query<Target>()
+    .Where(x => x.AnyTenant() && x.Flag)
+    .OrderBy(x => x.Id)
+    .Select(x => x.Id)
+    .ToArray();
+```
+
+## Configuring tenancy
+
+### Global policy — all documents
+
+```csharp
+storeOptions.Policies.AllDocumentsAreMultiTenanted();
+// Shorthand for:
+// storeOptions.Policies.ForAllDocuments(_ => _.TenancyStyle = TenancyStyle.Conjoined);
+```
+
+### Per-document override
+
+```csharp
+// Default is Single, override specific types to Conjoined
+storeOptions.Policies.ForAllDocuments(x => x.TenancyStyle = TenancyStyle.Single);
+storeOptions.Schema.For<Target>().MultiTenanted();
+```
+
+Or the reverse:
+
+```csharp
+// Default is Conjoined, override specific types back to Single
+storeOptions.Policies.ForAllDocuments(x => x.TenancyStyle = TenancyStyle.Conjoined);
+storeOptions.Schema.For<Target>().SingleTenanted();
+```
+
+### Mixed tenanted and non-tenanted types
+
+```csharp
+using var store = DocumentStore.For(opts =>
+{
+    opts.DatabaseSchemaName = "mixed_multi_tenants";
+    opts.Connection(ConnectionSource.ConnectionString);
+
+    opts.Schema.For<Target>().MultiTenanted(); // tenanted
+    opts.Schema.For<User>();                   // non-tenanted
+    opts.Schema.For<Issue>().MultiTenanted();  // tenanted
+});
+```
+
+With a mixed schema, the Green tenant session sees only its own `Target` and `Issue` records, but all `User` records (which are global):
+
+```csharp
+using (var session = store.QuerySession("Green"))
+{
+    // Tenant-scoped: only Green's targets
+    session.Query<Target>().Count().ShouldBe(10);
+
+    // Non-tenanted: all users
+    session.Query<User>().Count().ShouldBe(2);
+
+    // Cross-tenant query using TenantIsOneOf
+    session.Query<Issue>().Count(x => x.TenantIsOneOf(StorageConstants.DefaultTenantId)).ShouldBe(2);
+    session.Query<Target>().Count(x => x.TenantIsOneOf("Red")).ShouldBe(11);
+}
+```
+
+## Default tenant
+
+When multi-tenancy is enabled and no tenant is specified, Marten assigns `*DEFAULT*` as the tenant identifier (`Tenancy.DefaultTenantId`).
+
+To disallow any operations against the default tenant and force callers to always supply an explicit tenant:
+
+```csharp
+storeOptions.Advanced.DefaultTenantUsageEnabled = false;
+```
+
+With this setting, attempting to open a session without a tenant ID will throw `DefaultTenantUsageDisabledException`.
+
+## Table partitioning by tenant
+
+For systems with many tenants, [PostgreSQL table partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html) by tenant ID can yield significant performance gains. Partitioning lets PostgreSQL store each tenant's data in smaller, isolated table partitions, reducing index scan sizes.
+
+<Warning>
+Partitioning is opt-in and may require downtime when enabling it on existing tables. Marten must copy, drop, and recreate document storage to convert non-partitioned tables.
+</Warning>
+
+### Enable partitioning globally
+
+```csharp
+storeOptions.Policies.AllDocumentsAreMultiTenantedWithPartitioning(x =>
+{
+    // LIST partitioning with explicit partition definitions
+    x.ByList()
+        .AddPartition("t1", "T1")
+        .AddPartition("t2", "T2");
+
+    // LIST partitioning managed externally (e.g., by pg_partman)
+    x.ByExternallyManagedListPartitions();
+
+    // HASH partitioning across three partitions
+    x.ByHash("one", "two", "three");
+
+    // RANGE partitioning by tenant ID value ranges
+    x.ByRange()
+        .AddRange("north_america", "na", "nazzzzzzzzzz")
+        .AddRange("asia", "a", "azzzzzzzz");
+
+    // RANGE partitioning managed externally
+    x.ByExternallyManagedRangePartitions();
+}, PrimaryKeyTenancyOrdering.TenantId_Then_Id);
+```
+
+### Enable partitioning for a specific document type
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    opts.Connection("some connection string");
+
+    opts.Schema.For<User>().MultiTenantedWithPartitioning(x =>
+    {
+        x.ByExternallyManagedListPartitions();
+    });
+});
+```
+
+### Mixed tenancy with selective partitioning
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    opts.Connection("some connection string");
+
+    opts.Schema.For<Region>().SingleTenanted(); // global, no tenancy
+    opts.Schema.For<Invoice>().MultiTenanted();
+    opts.Schema.For<User>().MultiTenanted();
+
+    // Apply partitioning to all conjoined multi-tenanted types
+    opts.Policies.PartitionMultiTenantedDocuments(x =>
+    {
+        x.ByExternallyManagedListPartitions();
+    });
+});
+```
+
+## Marten-managed tenant partitioning
+
+For large numbers of tenants, Marten can manage the tenant-to-partition mapping in a dedicated database table (`mt_tenant_partitions`). This allows new tenants to be added at runtime without schema downtime:
+
+```csharp
+var builder = Host.CreateApplicationBuilder();
+builder.Services.AddMarten(opts =>
+{
+    opts.Connection(builder.Configuration.GetConnectionString("marten"));
+
+    opts.Policies.AllDocumentsAreMultiTenanted();
+
+    // Store tenant partition mappings in the "tenants" schema
+    opts.Policies.PartitionMultiTenantedDocumentsUsingMartenManagement("tenants");
+});
+```
+
+Add new tenant partitions at runtime:
+
+```csharp
+await theStore
+    .Advanced
+    .AddMartenManagedTenantsAsync(CancellationToken.None, "a1", "a2", "a3");
+```
+
+### Excluding document types from partitioning
+
+Use the `[DoNotPartition]` attribute:
+
+```csharp
+[DoNotPartition]
+public class DocThatShouldBeExempted1
+{
+    public Guid Id { get; set; }
+}
+```
+
+Or the fluent interface:
+
+```csharp
+Options.Schema.For<DocThatShouldBeExempted2>().DoNotPartition();
+```
+
+## Prefix all indexes with tenant_id
+
+When using conjoined tenancy with hash partitioning, multiple tenants may share a partition. Prefixing indexes with `tenant_id` improves index selectivity within each partition:
+
+```csharp
+_.Policies.ForAllDocuments(x =>
+{
+    x.StartIndexesByTenantId = true;
+});
+
+_.Schema.For<User>()
+    .StartIndexesByTenantId()
+    .Index(x => x.UserName);
+```
+
+## Deleting all data for a single tenant
+
+```csharp
+public static async Task delete_all_tenant_data(IDocumentStore store, CancellationToken token)
+{
+    await store.Advanced.DeleteAllTenantDataAsync("AAA", token);
+}
+```
+
+This deletes:
+- All event and event stream data for the named tenant
+- All document rows associated with that tenant across all conjoined multi-tenanted document types
+
+<Warning>
+This operation is permanent and may be slow on large databases. Run it during off-peak hours.
+</Warning>
+
+## How conjoined tenancy works in the schema
+
+When `TenancyStyle.Conjoined` is enabled, Marten adds a `tenant_id` column of type `varchar` (default value `*DEFAULT*`) to each document table. An index is created on this column automatically. Unique indexes can be optionally scoped per tenant — see [Indexing](/documents/indexing) for details.

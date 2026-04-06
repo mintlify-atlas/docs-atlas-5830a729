@@ -1,0 +1,225 @@
+---
+title: "Command Line Tools"
+description: "Use Marten's built-in CLI commands to apply database migrations, assert schema state, dump DDL, manage projections, and more — all from dotnet run."
+---
+
+Marten ships with a set of command line tools powered by the **JasperFx** and **Weasel** libraries. These commands let you manage database schema migrations, inspect configuration, and rebuild projections directly from the terminal — without writing any custom tooling.
+
+<Warning>
+The CLI commands require your application to be bootstrapped with the [.NET generic host builder](https://docs.microsoft.com/en-us/aspnet/core/fundamentals/host/generic-host) and Marten registered in the IoC container. They will not work with a standalone `DocumentStore` created outside of `IHost`.
+</Warning>
+
+## Setup
+
+<Steps>
+  <Step title="Call ApplyJasperFxExtensions()">
+    Add this line immediately after creating the `WebApplicationBuilder`, before calling `builder.Build()`:
+
+    ```csharp
+    var builder = WebApplication.CreateBuilder(args);
+
+    // Must be done before builder.Build()
+    builder.Host.ApplyJasperFxExtensions();
+    ```
+  </Step>
+  <Step title="Replace App.Run() with RunJasperFxCommands()">
+    Change the last line of your `Program.cs` from `app.Run()` to:
+
+    ```csharp
+    return await app.RunJasperFxCommands(args);
+    ```
+
+    This hands control to JasperFx when command line arguments are present, and falls back to normal HTTP hosting when none are.
+  </Step>
+</Steps>
+
+A minimal `Program.cs` looks like this:
+
+```csharp
+var builder = WebApplication.CreateBuilder(args);
+builder.Host.ApplyJasperFxExtensions();
+
+builder.Services.AddMarten(opts =>
+{
+    opts.Connection(builder.Configuration.GetConnectionString("Marten")!);
+}).UseLightweightSessions();
+
+var app = builder.Build();
+// ... middleware pipeline ...
+return await app.RunJasperFxCommands(args);
+```
+
+## Listing available commands
+
+```bash
+dotnet run -- help
+```
+
+This prints all available commands:
+
+```
+Alias         Description
+────────────────────────────────────────────────────────────────────────────
+check-env     Execute all environment checks against the application
+codegen       Utilities for working with JasperFx.CodeGeneration and RuntimeCompiler
+db-apply      Applies all outstanding changes to the database(s)
+db-assert     Assert that the existing database(s) matches the current configuration
+db-dump       Dumps the entire DDL for the configured Marten database
+db-list       List all database(s) based on the current configuration
+db-patch      Evaluates configuration and writes a patch/drop file if differences exist
+describe      Writes out a description of your running application
+help          List all the available commands
+marten        Advanced Marten operations to heal event store projections or reset data
+projections   Asynchronous projection and projection rebuilds
+resources     Check, setup, or teardown stateful resources
+run           Start and run this .NET application
+```
+
+For detailed help on any command:
+
+```bash
+dotnet run -- help [command]
+```
+
+## Database migration commands
+
+<CardGroup cols={2}>
+  <Card title="db-apply" icon="database">
+    Apply all outstanding schema migrations to every configured database. Use this in CI/CD pipelines before deploying a new version.
+
+    ```bash
+    dotnet run -- db-apply
+    ```
+  </Card>
+  <Card title="db-assert" icon="circle-check">
+    Assert that the current database schema exactly matches the application's configuration. Exits with a non-zero code if there are differences — useful as a deployment gate.
+
+    ```bash
+    dotnet run -- db-assert
+    ```
+  </Card>
+  <Card title="db-dump" icon="file-code">
+    Dump the full DDL for the Marten database to a SQL file.
+
+    ```bash
+    dotnet run -- db-dump -d Marten ./marten.sql
+    ```
+  </Card>
+  <Card title="db-patch" icon="file-pen">
+    Compare the current configuration against the live database and generate a patch SQL file plus a corresponding rollback drop file.
+
+    ```bash
+    dotnet run -- db-patch patch1.sql --drop patch1.drop.sql
+    ```
+  </Card>
+</CardGroup>
+
+## Projection commands
+
+### List projections
+
+```bash
+dotnet run -- projections list
+```
+
+### Rebuild all projections
+
+Stops the async daemon, rebuilds all projections from scratch against the stored events, and restarts:
+
+```bash
+dotnet run -- projections rebuild
+```
+
+### Rebuild a single projection
+
+Pass the projection name with `-p`:
+
+```bash
+dotnet run -- projections -p Course rebuild
+```
+
+The projection name is shown by `projections list`.
+
+See the [Async Daemon documentation](/events/projections/async-daemon) for more on projection management.
+
+## Advanced Marten operations
+
+The `marten` command exposes event store repair and data reset utilities:
+
+```bash
+dotnet run -- help marten
+```
+
+| Flag | Description |
+| ---- | ----------- |
+| `-a`, `--advance` | Advance the high-water mark to the highest detected event sequence |
+| `-c`, `--correct` | Attempt to correct event progression after database hiccups |
+| `-t`, `--tenant-id <tenantid>` | Limit the operation to a specific tenant |
+| `-r`, `--reset` | Reset all Marten data (destructive) |
+| `-v`, `--verbose` | Print verbose startup output and enable console logging |
+| `-l`, `--log-level` | Override log level (`Trace`, `Debug`, `Information`, `Warning`, `Error`) |
+| `-e`, `--environment` | Override `IHostEnvironment.EnvironmentName` |
+| `--config:<prop> <value>` | Override individual configuration items |
+
+Example — advance the event store high-water mark for tenant `acme`:
+
+```bash
+dotnet run -- marten --advance --tenant-id acme
+```
+
+## Code generation commands
+
+The `codegen` command lets you work with Marten's runtime-compiled storage providers. Use it as part of your build pipeline to pre-generate code so you don't pay compilation costs at startup.
+
+```bash
+# Preview what would be generated (no files written)
+dotnet run -- codegen preview
+
+# Verify generated code matches the current configuration
+dotnet run -- codegen test
+
+# Write generated code to your project (internal/codegen directory)
+dotnet run -- codegen write
+```
+
+## Describe command
+
+The `describe` command writes a human-readable summary of the application's Marten configuration — registered document types, indexes, projections, and more. Useful for audits and debugging:
+
+```bash
+dotnet run -- describe
+```
+
+## Using the CLI outside dotnet run
+
+For non-SDK workflows, compile your application normally and invoke the executable directly. A convenience shell wrapper helps in CI pipelines:
+
+```bash
+# marten.cmd (Windows) or marten.sh (*nix)
+dotnet run --project src/MyApp %*
+```
+
+Then run commands as:
+
+```bash
+marten db-apply --log log.txt
+marten db-assert --log log.txt
+marten db-dump ./database.sql
+marten db-patch patch1.sql --drop patch1.drop.sql
+```
+
+All commands accept `--log <file>` to capture output and `--conn` (or `-c`) to override the connection string.
+
+## Integration testing
+
+When running Marten inside an integration test host, enable auto-start so the host fully bootstraps before the test server is created:
+
+```csharp
+// JasperFx (Marten 8+)
+JasperFxEnvironment.AutoStartHost = true;
+
+// Oakton (Marten 7 and earlier)
+OaktonEnvironment.AutoStartHost = true;
+```
+
+Without this setting, the test server will fail to initialize.

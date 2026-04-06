@@ -1,0 +1,175 @@
+---
+title: "Indexing"
+description: "Improve query performance with computed indexes, duplicated field indexes, full-text search (GIN/GiST), unique indexes, foreign keys, and metadata indexes on JSONB document storage."
+---
+
+Without indexes, every query against a document table requires PostgreSQL to scan all rows and evaluate the `data` JSONB column. Marten gives you several indexing strategies to speed up your most important queries.
+
+<Warning>
+Marten owns all indexes on Marten-controlled tables. Any custom indexes must be declared through Marten itself. Indexes created outside of Marten will be dropped when Marten manages schema migrations.
+</Warning>
+
+## Computed indexes
+
+A computed index applies a PostgreSQL expression directly to the JSONB `data` column. This is the lightest-weight index option — no extra column is needed in the table.
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    opts.Connection("some connection string");
+
+    // Index on a top-level property
+    opts.Schema.For<User>().Index(x => x.UserName);
+
+    // Index on a nested property
+    opts.Schema.For<Target>().Index(x => x.Inner.Color);
+});
+```
+
+You can also configure index options such as name and uniqueness:
+
+```csharp
+opts.Schema.For<User>().Index(x => x.UserName, idx =>
+{
+    idx.IsUnique = true;
+    idx.IndexName = "idx_user_username";
+});
+```
+
+For multi-column indexes:
+
+```csharp
+opts.Schema.For<User>().Index(x => new { x.FirstName, x.LastName });
+```
+
+## Duplicated field indexes
+
+A duplicated field copies a document property into a dedicated, separate column on the table. This column can be queried and indexed like any normal relational column. Use this when you need the best possible read performance on a frequently queried field.
+
+```csharp
+opts.Schema.For<User>()
+    .Duplicate(x => x.UserName);
+```
+
+With custom column type or index settings:
+
+```csharp
+opts.Schema.For<User>()
+    .Duplicate(x => x.UserName, configure: idx =>
+    {
+        idx.IsUnique = true;
+    });
+```
+
+<Note>
+Duplicated fields increase insert and update cost because the value must be written to both `data` JSONB and the dedicated column. The tradeoff is worth it for columns used heavily in `WHERE` and `ORDER BY` clauses.
+</Note>
+
+## Full-text search indexes (GIN/GiST)
+
+Marten supports PostgreSQL full-text search through `GIN` and `GiST` indexes. Full-text indexes allow efficient searching across text content using `@@` matching.
+
+### GIN index on the entire document
+
+```csharp
+opts.Schema.For<Article>()
+    .FullTextIndex(); // creates a GIN index on to_tsvector('english', data::text)
+```
+
+### GIN index on specific fields
+
+```csharp
+opts.Schema.For<Article>()
+    .FullTextIndex(x => x.Title, x => x.Body);
+```
+
+### Specifying a language configuration
+
+```csharp
+opts.Schema.For<Article>()
+    .FullTextIndex(index =>
+    {
+        index.RegConfig = "french";
+    }, x => x.Title, x => x.Body);
+```
+
+### Querying with full-text search
+
+```csharp
+var results = await session.Query<Article>()
+    .Where(x => x.Search("postgresql indexing"))
+    .ToListAsync();
+
+// Or using the PlainTextSearch / PhraseSearch variants
+var phrase = await session.Query<Article>()
+    .Where(x => x.PhraseSearch("document database"))
+    .ToListAsync();
+```
+
+## Unique indexes
+
+Marten supports unique indexes to enforce uniqueness constraints on document properties:
+
+```csharp
+opts.Schema.For<User>()
+    .Index(x => x.UserName, idx => idx.IsUnique = true);
+```
+
+### Unique indexes scoped per tenant
+
+When using conjoined multi-tenancy, a unique index can be scoped so that uniqueness is enforced only within each tenant's data:
+
+```csharp
+opts.Schema.For<User>()
+    .Index(x => x.UserName, idx =>
+    {
+        idx.IsUnique = true;
+        idx.TenancyScope = TenancyScope.PerTenant;
+    });
+```
+
+## Foreign key indexes
+
+Marten can define foreign key relationships between document types. This is useful when one document type references the identity of another:
+
+```csharp
+opts.Schema.For<Issue>()
+    .ForeignKey<User>(x => x.AssigneeId);
+```
+
+A foreign key also implicitly creates a supporting index on the referencing column to avoid sequential scans during join operations.
+
+## Metadata indexes
+
+Marten provides pre-built index helpers for common metadata columns. See [Document Metadata](/documents/metadata) for the full list of available columns.
+
+```csharp
+opts.Schema.For<User>()
+    .AddLastModifiedIndex()    // index on mt_last_modified
+    .AddDeletedAtIndex();      // index on mt_deleted_at (only if soft-deleted)
+```
+
+These indexes are particularly useful when querying documents by modification time or soft-delete status.
+
+## Using attributes
+
+All index configurations can also be applied via attributes on the document class. This colocates the configuration with the type definition:
+
+```csharp
+[UniqueIndex(Members = new[] { nameof(UserName) })]
+public class User
+{
+    public Guid Id { get; set; }
+    public string UserName { get; set; }
+}
+```
+
+<Tip>
+The Marten team's preference is to keep persistence configuration in the `DocumentStore` setup rather than on document types, which keeps domain objects free of infrastructure concerns. Either approach works — choose whichever improves traceability for your team.
+</Tip>
+
+## DDL generation
+
+By default, Marten uses `CREATE INDEX IF NOT EXISTS` when generating index DDL. Index creation happens as part of Marten's schema management at application startup, or when running `IDocumentStore.Storage.ApplyAllConfiguredChangesToDatabaseAsync()`.
+
+Indexes are applied in the same migration run as table creation and alteration, so you can rely on your application startup to keep the schema in sync with your configuration.

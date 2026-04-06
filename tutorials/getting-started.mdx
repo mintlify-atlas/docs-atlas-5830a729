@@ -1,0 +1,142 @@
+---
+title: "Part 1: Getting Started"
+description: "Set up a local PostgreSQL database, define a FreightShipment document, and store and retrieve it using a Marten session."
+---
+
+This tutorial introduces Marten through a concrete scenario: a **freight shipping system**. A `Shipment` has an origin, destination, and a lifecycle (scheduled → picked up → in transit → delivered). We'll start by modeling it as a simple document.
+
+## Prerequisites
+
+<Steps>
+  <Step title="Start PostgreSQL with Docker">
+    ```yaml docker-compose.yml
+    version: '3'
+    services:
+      postgresql:
+        image: "postgres:latest"
+        ports:
+          - "5432:5432"
+        environment:
+          - POSTGRES_DATABASE=marten_tutorial
+          - POSTGRES_USER=postgres
+          - POSTGRES_PASSWORD=postgres
+    ```
+
+    ```bash
+    docker compose up -d
+    ```
+  </Step>
+  <Step title="Install Marten">
+    ```bash
+    dotnet add package Marten
+    ```
+  </Step>
+</Steps>
+
+## Define the Shipment document
+
+A Marten document is any plain C# class with an `Id` property. No base classes or attributes required:
+
+```csharp
+public class FreightShipment
+{
+    public Guid Id { get; set; }
+    public string Origin { get; set; } = string.Empty;
+    public string Destination { get; set; } = string.Empty;
+    public ShipmentStatus Status { get; set; } = ShipmentStatus.Scheduled;
+    public DateTimeOffset ScheduledAt { get; set; }
+    public DateTimeOffset? PickedUpAt { get; set; }
+    public DateTimeOffset? DeliveredAt { get; set; }
+    public DateTimeOffset? CancelledAt { get; set; }
+}
+
+public enum ShipmentStatus
+{
+    Scheduled,
+    PickedUp,
+    InTransit,
+    Delivered,
+    Cancelled
+}
+```
+
+Marten uses `Id` as the document identity by convention and stores the whole object as a `jsonb` column in PostgreSQL.
+
+## Configure a DocumentStore
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    opts.Connection(
+        "Host=localhost;Database=marten_tutorial;Username=postgres;Password=postgres");
+    opts.AutoCreateSchemaObjects = AutoCreate.All;
+});
+```
+
+`AutoCreate.All` tells Marten to create or update the `mt_doc_freightshipment` table automatically during development.
+
+## Store and retrieve a document
+
+```csharp
+await using var session = store.LightweightSession();
+
+var shipment = new FreightShipment
+{
+    Id = Guid.NewGuid(),
+    Origin = "Rotterdam",
+    Destination = "New York",
+    Status = ShipmentStatus.Scheduled,
+    ScheduledAt = DateTimeOffset.UtcNow
+};
+
+session.Store(shipment);
+await session.SaveChangesAsync();
+
+// Load it back
+var loaded = await session.LoadAsync<FreightShipment>(shipment.Id);
+Console.WriteLine($"Shipment from {loaded.Origin} to {loaded.Destination}: {loaded.Status}");
+```
+
+Marten stores the document as JSON in PostgreSQL. The stored row looks like:
+
+```json
+{
+  "Id": "3a1f...d45",
+  "Origin": "Rotterdam",
+  "Destination": "New York",
+  "Status": "Scheduled",
+  "ScheduledAt": "2025-03-21T08:30:00Z"
+}
+```
+
+## Update a document
+
+When the freight is picked up, load the document, mutate it, and save:
+
+```csharp
+await using var session = store.LightweightSession();
+
+var shipment = await session.LoadAsync<FreightShipment>(shipmentId);
+shipment.Status = ShipmentStatus.PickedUp;
+shipment.PickedUpAt = DateTimeOffset.UtcNow;
+
+session.Store(shipment);
+await session.SaveChangesAsync();
+```
+
+Marten performs an upsert using PostgreSQL's `INSERT ... ON CONFLICT DO UPDATE`, so the document is updated in place.
+
+<Note>
+  The document approach stores only the **current state** of a shipment. Each save overwrites the previous values. If you need a complete audit trail of all changes, the next step is [event sourcing](/tutorials/event-sourced-aggregate).
+</Note>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Part 2: Modeling Documents" icon="file-lines" href="/tutorials/modeling-documents">
+    Design richer domain models, query with LINQ, and add indexes for performance.
+  </Card>
+  <Card title="Part 3: Event-Sourced Aggregate" icon="arrows-rotate" href="/tutorials/event-sourced-aggregate">
+    Evolve to event sourcing to capture a full history of shipment state changes.
+  </Card>
+</CardGroup>

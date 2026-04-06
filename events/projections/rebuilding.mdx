@@ -1,0 +1,138 @@
+---
+title: Rebuilding Projections
+description: Replay all events to rebuild projections after code changes, with support for single-stream optimizations and zero-downtime blue/green deployments.
+---
+
+Projections need to be rebuilt when the code defining them changes in a way that requires events to be reapplied to maintain correct state. Marten's [async daemon](/events/projections/async-daemon) handles this — both inline and asynchronous projections can be rebuilt.
+
+Rebuilds can be triggered via the [command line](/configuration/cli) or programmatically in code.
+
+## Rebuilding a Single Projection
+
+Given a projection like this:
+
+```csharp
+public class ShopProjection: SingleStreamProjection<Guid, Shop>
+{
+    public ShopProjection()
+    {
+        Name = "Shop";
+    }
+
+    // Create a new Shop document based on a CreateShop event
+    public Shop Create(ShopCreated @event)
+    {
+        return new Shop(@event.Id, @event.Items);
+    }
+}
+```
+
+Build a daemon from your `IDocumentStore` and call `RebuildProjectionAsync()`:
+
+```csharp
+private IDocumentStore _store;
+
+public RebuildRunner(IDocumentStore store)
+{
+    _store = store;
+}
+
+public async Task RunRebuildAsync()
+{
+    using var daemon = await _store.BuildProjectionDaemonAsync();
+
+    await daemon.RebuildProjectionAsync("Shop", CancellationToken.None);
+}
+```
+
+You can also rebuild by projection type:
+
+```csharp
+await daemon.RebuildProjectionAsync<TripProjectionWithCustomName>(5.Minutes(), cancellation);
+```
+
+## Rebuilding a Single Stream
+
+For targeted repairs, Marten can rebuild the projection for a single stream by ID:
+
+```csharp
+await theStore.Advanced.RebuildSingleStreamAsync<SimpleAggregate>(streamId);
+```
+
+<Note>
+This API is intentionally limited today. Use it for targeted fixes, not bulk operations.
+</Note>
+
+## Optimized Single-Stream Projection Rebuilds
+
+Marten can rebuild single-stream projections faster by processing one stream at a time in reverse order of last modification. This approach produces less database load than the default "left fold from zero" approach and works well alongside `FetchForWriting()` for zero-downtime deployments.
+
+To enable it:
+
+```csharp
+builder.Services.AddMarten(opts =>
+{
+    opts.Connection("some connection string");
+
+    // Opts into a mode where Marten is able to rebuild single
+    // stream projections faster by building one stream at a time
+    // Does require new table migrations for Marten 7 users though
+    opts.Events.UseOptimizedProjectionRebuilds = true;
+});
+```
+
+<Warning>
+This optimization is limited to cases where there is **exactly one** single-stream projection per event stream. If two or more single-stream projections use the same event types, the optimized rebuild will not produce correct behavior. Enable it only when this constraint is met.
+</Warning>
+
+<Tip>
+This optimization is enabled by default starting in Marten 8. Marten 7 users must opt in explicitly because it requires a database schema migration.
+</Tip>
+
+## Blue/Green Deployments with Projection Versioning
+
+For zero-downtime deployments when projection code changes, Marten supports running old and new projection versions in parallel:
+
+<Steps>
+
+### Increment `ProjectionVersion`
+
+Increment the `ProjectionVersion` property on your projection class. This causes the new version to write to separate database tables, leaving the old version intact.
+
+### Register with Async Lifecycle
+
+Use `ProjectionLifecycle.Async` for the new version so it can catch up to the current event sequence while the old version continues serving requests.
+
+### Deploy Green Nodes
+
+Deploy new ("green") nodes running the updated code alongside existing ("blue") nodes. The green nodes build the new projection version while blue nodes continue serving traffic.
+
+### Switch Traffic
+
+Once the new projection has caught up to the current event sequence, redirect traffic to the green nodes.
+
+</Steps>
+
+The `FetchForWriting()` API handles this transition transparently — it provides strong consistency regardless of projection lifecycle, so command handlers work correctly during the cutover without any code changes.
+
+<Note>
+For a deeper discussion of this deployment strategy, see [Projections, Consistency Models, and Zero Downtime Deployments](https://jeremydmiller.com/2025/03/26/projections-consistency-models-and-zero-downtime-deployments-with-the-critter-stack/).
+</Note>
+
+## Command Line Rebuilds
+
+If you're using [Marten's command line support](/configuration/cli), use the `projections --rebuild` commands:
+
+```bash
+# Rebuild all known projections (inline + async)
+dotnet run -- projections --rebuild
+
+# Interactively select which projections to rebuild
+dotnet run -- projections -i --rebuild
+
+# Rebuild a single projection by shard name
+dotnet run -- projections --rebuild -p [shard name]
+
+# Rebuild projections for a specific tenant database
+dotnet run -- projections --rebuild --tenant tenant1
+```

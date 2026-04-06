@@ -1,0 +1,318 @@
+---
+title: Async Projections Daemon
+description: Configure and operate Marten's background projection engine — Solo vs. HotCold modes, error handling, diagnostics, and testing.
+---
+
+The **Async Daemon** is Marten's built-in asynchronous projection processing engine. It requires no external infrastructure beyond PostgreSQL and Marten itself. The daemon runs inside an `IHostedService` in your application.
+
+<Note>
+The async daemon is **disabled by default**. You must explicitly enable it and configure at least one async projection to use it.
+</Note>
+
+## Key Terms
+
+| Term | Definition |
+|---|---|
+| **Projection Shard** | A logical segment of events executed separately by the daemon |
+| **High Water Mark** | The furthest event sequence where all prior events can be safely processed in order. May lag behind the highest assigned sequence when there are gaps. |
+
+## Quick Setup
+
+There are two things to configure:
+
+1. Register projections with `ProjectionLifecycle.Async`
+2. Call `AddAsyncDaemon()` with either `DaemonMode.Solo` or `DaemonMode.HotCold`
+
+### Solo Mode
+
+Use Solo mode when there is only ever one running application node:
+
+```csharp
+var host = await Host.CreateDefaultBuilder()
+    .ConfigureServices(services =>
+    {
+        services.AddMarten(opts =>
+            {
+                opts.Connection("some connection string");
+
+                // Register any projections you need to run asynchronously
+                opts.Projections.Add<TripProjectionWithCustomName>(ProjectionLifecycle.Async);
+            })
+            // Turn on the async daemon in "Solo" mode
+            .AddAsyncDaemon(DaemonMode.Solo);
+    })
+    .StartAsync();
+```
+
+### HotCold Mode
+
+Use HotCold mode when running multiple application instances. Marten uses built-in leader election (via PostgreSQL advisory locks) to ensure each projection shard runs on exactly one node:
+
+```csharp
+var host = await Host.CreateDefaultBuilder()
+    .ConfigureServices(services =>
+    {
+        services.AddMarten(opts =>
+            {
+                opts.Connection("some connection string");
+
+                // Register any projections you need to run asynchronously
+                opts.Projections.Add<TripProjectionWithCustomName>(ProjectionLifecycle.Async);
+            })
+            // Turn on the async daemon in "HotCold" mode
+            // with built in leader election
+            .AddAsyncDaemon(DaemonMode.HotCold);
+    })
+    .StartAsync();
+```
+
+<Tip>
+If you experience "stale high water" detection or log messages about "event skipping," switch to the [Quick append mode](/events/appending#rich-vs-quick-appends). It is faster and substantially less likely to produce gaps in the event sequence that interfere with the daemon.
+</Tip>
+
+## Solo vs. HotCold
+
+| Mode | Behavior |
+|---|---|
+| **Solo** | Daemon starts automatically with the application; all projection shards run on that single node |
+| **HotCold** | Built-in leader election ensures each projection shard runs on exactly one process across your cluster |
+
+<Tip>
+In HotCold mode, Marten monitors the PostgreSQL advisory lock by running `SELECT pg_catalog.pg_sleep(60)` to detect database restarts or failovers. This query sleeps for 60 seconds and consumes no database resources, despite how it may appear in monitoring tools. To opt out, set `options.Events.UseMonitoredAdvisoryLock = false`.
+</Tip>
+
+## Projection Distribution
+
+In a single-database setup, Marten distributes projection shards by projection type across running nodes. When using [separate databases for multi-tenancy](/configuration/multitenancy), the daemon groups all projections for a single database onto the same executing node to reduce total connection count.
+
+## Error Handling
+
+You can configure how the daemon handles errors during continuous processing vs. projection rebuilds:
+
+```csharp
+using var host = await Host.CreateDefaultBuilder()
+    .ConfigureServices(services =>
+    {
+        services.AddMarten(opts =>
+            {
+                // connection information...
+
+                opts.Projections.Errors.SkipApplyErrors = true;
+                opts.Projections.Errors.SkipSerializationErrors = true;
+                opts.Projections.Errors.SkipUnknownEvents = true;
+
+                opts.Projections.RebuildErrors.SkipApplyErrors = false;
+                opts.Projections.RebuildErrors.SkipSerializationErrors = false;
+                opts.Projections.RebuildErrors.SkipUnknownEvents = false;
+            })
+            .AddAsyncDaemon(DaemonMode.HotCold);
+    }).StartAsync();
+```
+
+| Option | Continuous Default | Rebuild Default | Description |
+|---|---|---|---|
+| `SkipApplyErrors` | `true` | `false` | Skip errors from your projection code |
+| `SkipSerializationErrors` | `true` | `false` | Skip events that fail to deserialize |
+| `SkipUnknownEvents` | `true` | `false` | Skip event types not known to Marten |
+
+If an error is encountered and not configured to be skipped, the projection shard will be paused. During a rebuild, this stops the rebuild immediately.
+
+<Tip>
+Skipping unknown event types is important for "blue/green" deployments where a new application version introduces a brand-new event type that older nodes don't recognize.
+</Tip>
+
+Skipped "poison pill" events are recorded in the `mt_doc_deadletterevent` table along with the exception. Use this information to diagnose and fix root causes, then replay those events.
+
+## Accessing the Running Daemon
+
+You can access the executing daemon instance at runtime to inspect progress or start/stop individual projection shards:
+
+```csharp
+public static async Task accessing_the_daemon(IHost host)
+{
+    // This is a new service introduced by Marten 7.0 that
+    // is automatically registered as a singleton in your
+    // application by IServiceCollection.AddMarten()
+
+    var coordinator = host.Services.GetRequiredService<IProjectionCoordinator>();
+
+    // If targeting only a single database with Marten
+    var daemon = coordinator.DaemonForMainDatabase();
+    await daemon.StopAgentAsync("Trip:All");
+
+    // If targeting multiple databases for multi-tenancy
+    var daemon2 = await coordinator.DaemonForDatabase("tenant1");
+    await daemon.StopAllAsync();
+}
+```
+
+## Using the Daemon from DocumentStore
+
+If you're not using `AddMarten()` with a host builder, you can still run the daemon directly from `IDocumentStore`:
+
+```csharp
+public static async Task UseAsyncDaemon(IDocumentStore store, CancellationToken cancellation)
+{
+    using var daemon = await store.BuildProjectionDaemonAsync();
+
+    // Fire up everything!
+    await daemon.StartAllAsync();
+
+    // or instead, rebuild a single projection
+    await daemon.RebuildProjectionAsync("a projection name", 5.Minutes(), cancellation);
+
+    // or a single projection by its type
+    await daemon.RebuildProjectionAsync<TripProjectionWithCustomName>(5.Minutes(), cancellation);
+
+    // Be careful with this. Wait until the async daemon has completely
+    // caught up with the currently known high water mark
+    await daemon.WaitForNonStaleData(5.Minutes());
+
+    // Start a single projection shard
+    await daemon.StartAgentAsync("shard name", cancellation);
+
+    // Or change your mind and stop the shard you just started
+    await daemon.StopAgentAsync("shard name");
+
+    // No, shut them all down!
+    await daemon.StopAllAsync();
+}
+```
+
+## Diagnostics
+
+```csharp
+public static async Task ShowDaemonDiagnostics(IDocumentStore store)
+{
+    // This will tell you the current progress of each known projection shard
+    // according to the latest recorded mark in the database
+    var allProgress = await store.Advanced.AllProjectionProgress();
+    foreach (var state in allProgress) Console.WriteLine($"{state.ShardName} is at {state.Sequence}");
+
+    // This will allow you to retrieve some basic statistics about the event store
+    var stats = await store.Advanced.FetchEventStoreStatistics();
+    Console.WriteLine($"The event store highest sequence is {stats.EventSequenceNumber}");
+
+    // This will let you fetch the current shard state of a single projection shard,
+    // but in this case we're looking for the daemon high water mark
+    var daemonHighWaterMark = await store.Advanced.ProjectionProgressFor(new ShardName(ShardState.HighWaterMark));
+    Console.WriteLine($"The daemon high water sequence mark is {daemonHighWaterMark}");
+}
+```
+
+## Testing Async Projections
+
+Asynchronous projections are tricky to test because of timing — you need to wait for the daemon to catch up to your newly appended events. Use `WaitForNonStaleProjectionDataAsync()`:
+
+```csharp
+public async Task run_simultaneously()
+{
+    StoreOptions(x => x.Projections.Add(new DistanceProjection(), ProjectionLifecycle.Async));
+
+    NumberOfStreams = 10;
+
+    var agent = await StartDaemon();
+
+    // This method publishes a random number of events
+    await PublishSingleThreaded();
+
+    // Wait for all projections to reach the highest event sequence point
+    // as of the time this method is called
+    await theStore.WaitForNonStaleProjectionDataAsync(15.Seconds());
+
+    await CheckExpectedResults();
+}
+```
+
+The basic test pattern is:
+
+1. Start the async daemon running continuously
+2. Append events as your test input
+3. Call `WaitForNonStaleProjectionDataAsync()` before asserting expected outcomes
+
+If you are integration testing via `IHost` (e.g. with Alba), call the extension method on the host:
+
+```csharp
+await host.WaitForNonStaleProjectionDataAsync(15.Seconds());
+```
+
+## Querying for Non-Stale Data
+
+If you need up-to-date projection data within a request, use `QueryForNonStaleData<T>()`. This waits for the async projection to catch up to the latest event sequence before returning results:
+
+```csharp
+var builder = Host.CreateApplicationBuilder();
+builder.Services.AddMarten(opts =>
+{
+    opts.Connection(builder.Configuration.GetConnectionString("marten"));
+    opts.Projections.Add<TripProjection>(ProjectionLifecycle.Async);
+}).AddAsyncDaemon(DaemonMode.HotCold);
+
+using var host = builder.Build();
+await host.StartAsync();
+
+await using var session = host.DocumentStore().LightweightSession();
+
+// This query operation will first "wait" for the asynchronous projection building the
+// Trip aggregate document to catch up to at least the highest event sequence number assigned
+// at the time this method is called
+var latest = await session.QueryForNonStaleData<Trip>(5.Seconds())
+    .OrderByDescending(x => x.Started)
+    .Take(10)
+    .ToListAsync();
+```
+
+<Warning>
+`QueryForNonStaleData` can time out if the projection cannot catch up within the specified timeout. Use it cautiously and choose the timeout carefully.
+</Warning>
+
+## Migrating a Projection from Inline to Async
+
+If you want to move a projection from `Inline` to `Async` without a full rebuild (because there is no structural change to the projection), use `SubscribeAsInlineToAsync()`:
+
+```csharp
+opts
+    .Projections
+    .Snapshot<SimpleAggregate>(SnapshotLifecycle.Async, o =>
+    {
+        // This option tells Marten to start the async projection at the highest
+        // event sequence assigned as the processing floor if there is no previous
+        // async daemon progress for this projection
+        o.SubscribeAsInlineToAsync();
+    });
+```
+
+<Warning>
+This only works correctly if you have system downtime before deploying the change. This feature does not support blue/green deployments — Marten needs the system to be at rest before starting the projection asynchronously.
+</Warning>
+
+## Command Line Support
+
+If you're using [Marten's command line support](/configuration/cli), the `projections` command helps manage the daemon at development or deployment time:
+
+```bash
+# Start and run the async daemon
+dotnet run -- projections
+
+# Interactively select which projections to run
+dotnet run -- projections -i
+
+# List all known projection shards
+dotnet run -- projections --list
+
+# Run a specific projection shard
+dotnet run -- projections -p [shard name]
+
+# Rebuild all projections (inline + async)
+dotnet run -- projections --rebuild
+
+# Rebuild a single projection
+dotnet run -- projections --rebuild -p [shard name]
+
+# Rebuild projections for a specific tenant database
+dotnet run -- projections --rebuild --tenant tenant1
+```
+
+## PgBouncer Compatibility
+
+If you use PgBouncer with Marten's async daemon, review the [Npgsql PgBouncer configuration settings](https://www.npgsql.org/doc/compatibility.html#pgbouncer). The async daemon uses PostgreSQL advisory locks for work distribution, and PgBouncer can interfere with that mechanism without the proper Npgsql connection settings.

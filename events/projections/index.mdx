@@ -1,0 +1,162 @@
+---
+title: Projections
+description: Build read-side views from raw event data using Marten's inline, async, and live projection system.
+---
+
+<Tip>
+The CQRS style of architecture does not require event sourcing, and event sourcing can technically be used without CQRS — but the two concepts complement each other extremely well. Marten's documentation assumes you are building within a CQRS architecture.
+</Tip>
+
+You've made the decision to use event sourcing and your system of record is a stream of immutable events. Now you need to answer: **what does the current state of the system look like?** That's where Marten's projection subsystem comes in.
+
+Projections translate raw event data into useful .NET objects that are easy to query, display in a UI, or use to make business decisions.
+
+## Why Projections?
+
+Marten projections serve three broad purposes:
+
+- **Write model** — used by command handlers to support decision making. These are strongly consistent with the current event state and often lean toward the minimal information needed.
+- **Read model** — supplied to clients like UIs or downstream systems. Often richer than a write model, including denormalized names, contact info, and related data.
+- **Query model** — a read-only, denormalized view persisted in a way that makes LINQ or SQL queries simple — useful for reporting and dashboard screens.
+
+One of Marten's biggest advantages as an event sourcing solution is how seamlessly the "PostgreSQL as document database" features integrate with the event store. Projections can be stored as JSONB documents and queried with the full Marten LINQ provider.
+
+## How Projections Work
+
+At a high level, built-in Marten projections do one of:
+
+1. **Live Aggregation** — load events into memory and fold them into a .NET object on demand, without persisting the result
+2. **Persisted Document Aggregation** — translate events into .NET objects stored as Marten documents, queryable with LINQ
+3. **Flat Table Projections** — aggregate event data into plain relational tables in PostgreSQL
+
+## Projection Lifecycles
+
+The most important concept to understand is *when* a projection is calculated. Marten expresses this through `ProjectionLifecycle`:
+
+```csharp
+var builder = Host.CreateApplicationBuilder();
+builder.Services.AddMarten(opts =>
+{
+    opts.Connection(builder.Configuration.GetConnectionString("marten"));
+
+    // Just in case you need Marten to "know" about a projection that will
+    // only be calculated "Live", you can register it upfront
+    opts.Projections.Add<MySpecialProjection>(ProjectionLifecycle.Live);
+
+    // Or instead, we want strong consistency at all times
+    // so that the stored projection documents always exactly reflect
+    // the current event state
+    opts.Projections.Add<MySpecialProjection>(ProjectionLifecycle.Inline);
+
+    // Or even differently, we can live with eventual consistency and
+    // let Marten use its "Async Daemon" to continuously update the stored
+    // documents being built out by our projection in the background
+    opts.Projections.Add<MySpecialProjection>(ProjectionLifecycle.Async);
+
+    // Just for the sake of completeness, "self-aggregating" types
+    // can be registered as projections in Marten with this syntax
+    // where "Snapshot" now means "a version of the projection from the events"
+    opts.Projections.Snapshot<QuestParty>(SnapshotLifecycle.Inline);
+    opts.Projections.Snapshot<QuestParty>(SnapshotLifecycle.Async);
+
+    // This is the equivalent of ProjectionLifecycle.Live
+    opts.Projections.LiveStreamAggregation<QuestParty>();
+});
+```
+
+| Lifecycle | When it runs | Consistency |
+|---|---|---|
+| `Inline` | Inside the same transaction as event capture | Strong |
+| `Async` | In a background process via the Async Daemon | Eventual |
+| `Live` | On demand in memory, never persisted | Always current |
+
+## Aggregates
+
+Aggregates condense data from a single stream. The conventional approach is to expose `Apply(<EventType>)` and `Create(<EventType>)` methods on your aggregate class. Marten discovers these by convention:
+
+```csharp
+public sealed record QuestParty(Guid Id, List<string> Members)
+{
+    // These methods take in events and update the QuestParty
+    public static QuestParty Create(QuestStarted started) => new(started.QuestId, []);
+    public static QuestParty Apply(MembersJoined joined, QuestParty party) =>
+        party with
+        {
+            Members = party.Members.Union(joined.Members).ToList()
+        };
+
+    public static QuestParty Apply(MembersDeparted departed, QuestParty party) =>
+        party with
+        {
+            Members = party.Members.Where(x => !departed.Members.Contains(x)).ToList()
+        };
+
+    public static QuestParty Apply(MembersEscaped escaped, QuestParty party) =>
+        party with
+        {
+            Members = party.Members.Where(x => !escaped.Members.Contains(x)).ToList()
+        };
+}
+```
+
+## Choosing a Projection Type
+
+Marten provides five main projection recipes:
+
+1. **Single Stream Projections** — combine events from a single stream into a single aggregate view
+2. **Multi Stream Projections** — aggregate a view against arbitrary groupings of events across streams
+3. **Event Projections** — create or delete one or more documents for each individual event
+4. **Custom Aggregations** — for complex logic such as soft-deleted aggregates that can be recreated
+5. **Custom Projections** — build your own from scratch when none of the recipes fit
+
+<Note>
+All built-in aggregated projection types share a common base and follow the same core method conventions. Methods named `Apply`, `Create`, and `ShouldDelete` are automatically called by Marten's projection engine based on event type.
+</Note>
+
+## Inline Projections
+
+An inline projection executes at the same time as event capture, in the same database transaction. This is as strong as consistency gets:
+
+```csharp
+var store = DocumentStore.For(opts =>
+{
+    opts.Connection("some connection string");
+
+    opts.Projections.Add(new MonsterDefeatedTransform(),
+        ProjectionLifecycle.Inline);
+});
+
+await using var session = store.LightweightSession();
+
+var streamId = session.Events
+    .StartStream<QuestParty>(started, joined, slayed1, slayed2, joined2).Id;
+
+// The projection is going to be applied right here during
+// the call to SaveChangesAsync() and the resulting document update
+// of the new MonsterDefeated document will happen in the same database
+// transaction
+await theSession.SaveChangesAsync();
+```
+
+<Warning>
+Some event metadata — `IEvent.Version` and `IEvent.Sequence` — is not available during inline projection execution when using the ["Quick" append mode](/events/appending). If you need this metadata, use async or live projections, or switch to "Rich" append mode.
+</Warning>
+
+## Rebuilding Projections
+
+When the code defining a projection changes in a way that requires events to be reapplied, you can rebuild the entire projection using the async daemon. See [Rebuilding Projections](/events/projections/rebuilding) for details.
+
+<Warning>
+By default, Marten tries to use the **default constructor** when creating new projection objects. If no default constructor exists, Marten creates an uninitialized object — meaning no member initializers will run. All members must be initialized within event handler methods in that case.
+</Warning>
+
+## Learn More
+
+<CardGroup cols={2}>
+  <Card title="Async Daemon" href="/events/projections/async-daemon" icon="gear">
+    Configure and operate the background projection processing engine.
+  </Card>
+  <Card title="Rebuilding Projections" href="/events/projections/rebuilding" icon="arrow-rotate-left">
+    Replay all events to rebuild projections after a code change.
+  </Card>
+</CardGroup>

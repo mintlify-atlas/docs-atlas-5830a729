@@ -1,0 +1,165 @@
+---
+title: "Diagnostics"
+description: "Preview SQL queries, inspect execution plans, monitor request counts, and plug in custom logging to understand Marten's behavior."
+---
+
+Marten provides several tools for understanding and debugging database interactions: LINQ query previews, PostgreSQL EXPLAIN plans, request counting, custom logging, and session event listeners.
+
+## Previewing LINQ queries as SQL
+
+Use `ToCommand()` to see the exact SQL Marten will execute for a LINQ query — without running it:
+
+```csharp
+var queryable = theStore.QuerySession()
+    .Query<Trade>()
+    .Where(x => x.Value > 2000);
+
+var cmd = queryable.ToCommand(FetchType.FetchMany);
+Debug.WriteLine(cmd.CommandText);
+// Output: select d.data from mt_doc_trade as d where d.value > :arg0
+```
+
+## PostgreSQL EXPLAIN plans
+
+Get a full query plan to diagnose performance issues:
+
+```csharp
+var queryable = theStore.QuerySession()
+    .Query<Trade>()
+    .Where(x => x.Value > 2000);
+
+var plan = await queryable.ExplainAsync();
+Console.WriteLine($"NodeType: {plan.NodeType}");
+Console.WriteLine($"TotalCost: {plan.TotalCost}");
+Console.WriteLine($"PlanRows: {plan.PlanRows}");
+```
+
+## Request counting
+
+Track how many database commands a session issues — useful for detecting chatty code:
+
+```csharp
+using var session = theStore.QuerySession();
+
+var users = session.Query<User>().ToList();
+var count = session.Query<User>().Count();
+var any = session.Query<User>().Any();
+
+session.RequestCount.ShouldBe(3);
+```
+
+## Getting PostgreSQL version
+
+```csharp
+var pgVersion = theStore.Diagnostics.GetPostgresVersion();
+```
+
+## Custom logging
+
+Implement `IMartenLogger` to plug in structured logging, metrics, or tracing:
+
+```csharp
+public interface IMartenLogger
+{
+    IMartenSessionLogger StartSession(IQuerySession session);
+    void SchemaChange(string sql);
+}
+
+public interface IMartenSessionLogger
+{
+    void LogSuccess(NpgsqlCommand command);
+    void LogFailure(NpgsqlCommand command, Exception ex);
+    void LogSuccess(NpgsqlBatch batch);
+    void LogFailure(NpgsqlBatch batch, Exception ex);
+    void RecordSavedChanges(IDocumentSession session, IChangeSet commit);
+    void OnBeforeExecute(NpgsqlCommand command);
+    void OnBeforeExecute(NpgsqlBatch batch);
+}
+```
+
+Register a logger on the store:
+
+```csharp
+var store = DocumentStore.For(_ =>
+{
+    _.Logger(new ConsoleMartenLogger());
+});
+```
+
+Or override the logger for a single session:
+
+```csharp
+using var session = store.LightweightSession();
+session.Logger = new RecordingLogger();
+```
+
+<Tip>
+  In xUnit tests, use `TestOutputMartenLogger` to pipe Marten SQL logs to the test output window:
+
+  ```csharp
+  theSession.Logger = new TestOutputMartenLogger(_output);
+  ```
+</Tip>
+
+## Disabling Npgsql logging
+
+Npgsql's verbose logging is enabled by default in Marten. Disable it to reduce log noise:
+
+```csharp
+services.AddMarten(opts =>
+{
+    opts.Connection(ConnectionSource.ConnectionString);
+    opts.DisableNpgsqlLogging = true;
+});
+```
+
+## Session event listeners
+
+Listen to document persistence events — before and after commit — using `IDocumentSessionListener`:
+
+```csharp
+public class SimpleSessionListener : DocumentSessionListenerBase
+{
+    public override Task BeforeSaveChangesAsync(
+        IDocumentSession session, CancellationToken token)
+    {
+        var pending = session.PendingChanges;
+
+        pending.InsertsFor<User>()
+            .Each(user => Debug.WriteLine($"New user: {user.UserName}"));
+
+        pending.UpdatesFor<User>()
+            .Each(user => Debug.WriteLine($"Updated user {user.UserName}"));
+
+        return Task.CompletedTask;
+    }
+
+    public override Task AfterCommitAsync(
+        IDocumentSession session, IChangeSet commit, CancellationToken token)
+    {
+        commit.Updated.Each(x => Debug.WriteLine($"{x} was updated"));
+        commit.Inserted.Each(x => Debug.WriteLine($"{x} was inserted"));
+        commit.Deleted.Each(x => Debug.WriteLine($"{x} was deleted"));
+
+        return Task.CompletedTask;
+    }
+}
+```
+
+Register listeners on `StoreOptions`:
+
+```csharp
+options.Listeners.Add(new SimpleSessionListener());
+```
+
+### Async Daemon listeners
+
+For events during async projection processing, use `AsyncListeners` (these do NOT fire during rebuilds):
+
+```csharp
+StoreOptions(x =>
+{
+    x.Projections.Add(new TripProjection(), ProjectionLifecycle.Async);
+    x.Projections.AsyncListeners.Add(new FakeListener());
+});
+```

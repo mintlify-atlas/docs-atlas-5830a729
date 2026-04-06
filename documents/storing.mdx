@@ -1,0 +1,307 @@
+---
+title: "Storing Documents"
+description: "Store, insert, update, and bulk-load documents using IDocumentSession. Covers upsert semantics, explicit insert/update operations, bulk insert modes, and document identity strategies."
+---
+
+The primary function of Marten is to store and retrieve documents in PostgreSQL. All write operations are queued in an `IDocumentSession` and flushed to the database as a single transaction when `SaveChangesAsync()` is called.
+
+## Upsert with Store()
+
+PostgreSQL has an efficient [upsert](https://wiki.postgresql.org/wiki/UPSERT) capability that Marten exploits via `IDocumentSession.Store()`. You do not need to know whether a document is new or existing — Marten handles both cases transparently.
+
+```csharp
+using var store = DocumentStore.For("some connection string");
+
+await using var session = store.LightweightSession();
+
+var newUser = new User
+{
+    UserName = "travis.kelce"
+};
+
+var existingUser = await session.Query<User>()
+    .SingleAsync(x => x.UserName == "patrick.mahomes");
+
+existingUser.Roles = new[] {"admin"};
+
+// Storing one brand new document, and one existing document that will
+// just be replaced upon SaveChangesAsync()
+session.Store(newUser, existingUser);
+
+await session.SaveChangesAsync();
+```
+
+### Storing mixed document types
+
+`Store()` infers the document type from the generic parameter. To store a heterogeneous collection, use `Store<object>()` or `StoreObjects()`:
+
+```csharp
+using var store = DocumentStore.For("some connection string");
+var user1 = new User();
+var user2 = new User();
+var issue1 = new Issue();
+var issue2 = new Issue();
+var company1 = new Company();
+var company2 = new Company();
+
+await using var session = store.LightweightSession();
+
+session.Store<object>(user1, user2, issue1, issue2, company1, company2);
+await session.SaveChangesAsync();
+
+// Or using StoreObjects with any IEnumerable<object>
+var documents = new object[] {user1, user2, issue1, issue2, company1, company2};
+session.StoreObjects(documents);
+await session.SaveChangesAsync();
+```
+
+## Explicit Insert and Update
+
+While `Store()` performs an upsert, `IDocumentSession` also provides methods to enforce specific persistence behavior:
+
+- **`Insert()`** — stores a document only if it does not already exist. Throws `DocumentAlreadyExistsException` on conflict.
+- **`Update()`** — updates an existing document. Throws `NonExistentDocumentException` if the document is not found.
+
+```csharp
+using (var session = theStore.LightweightSession())
+{
+    session.Insert(target);
+    await session.SaveChangesAsync();
+}
+```
+
+<Note>
+Use `Insert()` when you want the database to enforce uniqueness — for example, when creating new resources from an HTTP POST. Use `Update()` when you need a guarantee that you are modifying an existing record.
+</Note>
+
+## Bulk loading
+
+Marten supports [PostgreSQL's COPY](https://www.postgresql.org/docs/current/sql-copy.html) command for very efficient batch inserts — useful for seeding test data or running data migrations.
+
+```csharp
+// Generate some randomized document data
+var data = Target.GenerateRandomData(100).ToArray();
+
+// Load all of these into a Marten-ized database
+await theStore.BulkInsertAsync(data, batchSize: 500);
+```
+
+<Tip>
+For large document collections, page calls to `BulkInsertAsync()` to stay within manageable batch sizes. Prefer the asynchronous variant to avoid blocking threads under load.
+</Tip>
+
+### Bulk insert modes
+
+By default, bulk insert fails if any document's identity conflicts with existing data. Control this behavior with `BulkInsertMode`:
+
+```csharp
+var data = Target.GenerateRandomData(100).ToArray();
+
+using var store = DocumentStore.For("some connection string");
+
+// Discard any documents that match the identity of an existing document
+await store.BulkInsertDocumentsAsync(data, BulkInsertMode.IgnoreDuplicates);
+
+// Default: fail if any duplicate identities are detected
+await store.BulkInsertDocumentsAsync(data, BulkInsertMode.InsertsOnly);
+
+// Overwrite any existing documents with the same identity
+await store.BulkInsertDocumentsAsync(data, BulkInsertMode.OverwriteExisting);
+
+// Overwrite only if the expected version matches
+await store.BulkInsertDocumentsAsync(data, BulkInsertMode.OverwriteIfVersionMatches);
+```
+
+### Optimistic version matching
+
+`OverwriteIfVersionMatches` will only overwrite a document if the version of the document being loaded matches the version already in the database:
+
+```csharp
+await store.BulkInsertDocumentsAsync(data, BulkInsertMode.OverwriteIfVersionMatches);
+```
+
+See [Optimistic Concurrency](/documents/metadata) for details on document versioning.
+
+### Bulk insert with multi-tenancy
+
+When documents are multi-tenanted, bulk insert is limited to one tenant at a time:
+
+```csharp
+var data = Target.GenerateRandomData(100).ToArray();
+
+using var store = DocumentStore.For(opts =>
+{
+    opts.Connection("some connection string");
+    opts.Policies.AllDocumentsAreMultiTenanted();
+});
+
+// Specify the tenant id as the first argument
+await store.BulkInsertDocumentsAsync("a tenant id", data);
+```
+
+## Document identity strategies
+
+Marten requires each document type to have a single identity member named `id`, `Id`, or `ID`. The supported types are:
+
+<AccordionGroup>
+  <Accordion title="Guid (default)">
+    Marten assigns a sequential CombGuid automatically when the identity is empty. CombGuids improve insert performance by reducing B-tree index fragmentation.
+
+    ```csharp
+    public class Category
+    {
+        // Guid's work; fields are also accepted
+        public Guid Id;
+    }
+    ```
+
+    To use sequential Guid generation globally:
+
+    ```csharp
+    options.Policies.ForAllDocuments(m =>
+    {
+        if (m.IdType == typeof(Guid))
+        {
+            m.IdStrategy = new SequentialGuidIdGeneration();
+        }
+    });
+    ```
+  </Accordion>
+
+  <Accordion title="int / long (HiLo)">
+    Numeric identifiers use a [HiLo sequence](https://stackoverflow.com/questions/282099/whats-the-hi-lo-algorithm). Marten assigns the value immediately on `Store()`.
+
+    ```csharp
+    public class Invoice
+    {
+        // int and long are both supported; "id" is also accepted
+        public int id { get; set; }
+    }
+    ```
+
+    Override HiLo settings globally:
+
+    ```csharp
+    var store = DocumentStore.For(_ =>
+    {
+        _.Advanced.HiloSequenceDefaults.MaxLo = 55;
+        _.Connection(ConnectionSource.ConnectionString);
+        _.DatabaseSchemaName = "sequences";
+    });
+    ```
+
+    Or per document type using the fluent interface:
+
+    ```csharp
+    var store = DocumentStore.For(_ =>
+    {
+        _.Schema.For<IntDoc>()
+            .HiloSettings(new HiloSettings {MaxLo = 66});
+
+        _.Connection(ConnectionSource.ConnectionString);
+        _.DatabaseSchemaName = "sequences";
+    });
+    ```
+  </Accordion>
+
+  <Accordion title="string">
+    String identities require you to supply the value yourself before calling `Store()`. Optionally use the identity-key strategy for auto-generated string keys:
+
+    ```csharp
+    public class Division
+    {
+        public string Id { get; set; }
+    }
+    ```
+
+    Identity key auto-generation (pattern: `[alias]/[sequence]`):
+
+    ```csharp
+    var store = DocumentStore.For(opts =>
+    {
+        opts.Connection("some connection string");
+        opts.Schema.For<DocumentWithStringId>()
+            .UseIdentityKey()
+            .DocumentAlias("doc");
+    });
+    ```
+  </Accordion>
+
+  <Accordion title="Strong typed identifiers">
+    Marten supports C# record structs and other immutable struct types that wrap an inner `Guid`, `int`, `long`, or `string`. The type name must end with `Id`.
+
+    ```csharp
+    // A Vogen value object wrapping Guid
+    [ValueObject<Guid>]
+    public readonly partial struct InvoiceId;
+
+    public class Invoice
+    {
+        public InvoiceId? Id { get; set; }
+        public string Name { get; set; }
+    }
+    ```
+
+    Usage is the same as primitive identity types:
+
+    ```csharp
+    var invoice = new Invoice();
+    theSession.Insert(invoice);
+    await theSession.SaveChangesAsync();
+
+    var loaded = await theSession.LoadAsync<Invoice>(invoice.Id);
+    ```
+  </Accordion>
+
+  <Accordion title="Custom identity strategy">
+    Implement `IIdGeneration` to define your own identity assignment logic:
+
+    ```csharp
+    public class CustomIdGeneration : IIdGeneration
+    {
+        public bool IsNumeric { get; } = false;
+
+        public void GenerateCode(GeneratedMethod assign, DocumentMapping mapping)
+        {
+            var document = new Use(mapping.DocumentType);
+            assign.Frames.Code($"_setter({{0}}, \"newId\");", document);
+            assign.Frames.Code($"return {{0}}.{mapping.CodeGen.AccessId};", document);
+        }
+    }
+    ```
+
+    Apply globally:
+
+    ```csharp
+    options.Policies.ForAllDocuments(m =>
+    {
+        if (m.IdType == typeof(string))
+        {
+            m.IdStrategy = new CustomIdGeneration();
+        }
+    });
+    ```
+
+    Or for a specific document type:
+
+    ```csharp
+    options.Schema.For<UserWithString>().IdStrategy(new CustomIdGeneration());
+    ```
+  </Accordion>
+</AccordionGroup>
+
+### Overriding the identity member
+
+If you need to use a property that doesn't follow the `Id`/`id`/`ID` naming convention, use the `[Identity]` attribute or fluent configuration:
+
+```csharp
+public class NonStandardDoc
+{
+    [Identity]
+    public string Name;
+}
+```
+
+```csharp
+storeOptions.Schema.For<OverriddenIdDoc>().Identity(x => x.Name);
+```

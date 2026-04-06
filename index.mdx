@@ -1,97 +1,91 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Marten — .NET Document DB & Event Store on PostgreSQL"
+description: "Use PostgreSQL as a transactional document database and a fully-featured ACID-compliant event store in your .NET applications."
 ---
 
-## Setting up
+Marten is a .NET library that lets you use [PostgreSQL](https://www.postgresql.org/) as both a **document-oriented database** and a **full-featured event store** — all with ACID guarantees and without leaving the .NET ecosystem. Build modern, event-driven systems with strong consistency and minimal infrastructure complexity.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Getting Started" icon="rocket" href="/getting-started">
+    Install Marten and connect to PostgreSQL in minutes. Store and query your first document.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Document Database" icon="database" href="/documents/index">
+    Store .NET objects as JSON in PostgreSQL with LINQ querying, indexing, and multi-tenancy.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Event Store" icon="timeline" href="/events/index">
+    Append immutable events, build projections, and run the Async Daemon for full event sourcing.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Tutorials" icon="graduation-cap" href="/tutorials/index">
+    Follow a real-world freight management example covering documents, events, and projections.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Why Marten?
 
-Everything you need to create world-class documentation.
+Marten eliminates the need for separate infrastructure by enabling PostgreSQL to serve as both a document store and an event store — with true transactional consistency across both.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={2}>
+  <Card title="LINQ Querying" icon="magnifying-glass" href="/documents/querying/index">
+    Query documents using standard .NET LINQ — no custom query language to learn.
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Projections" icon="layer-group" href="/events/projections/index">
+    Build read models from events inline, asynchronously, or as live aggregations.
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="Async Daemon" icon="bolt" href="/events/projections/async-daemon">
+    Background processing engine for building and rebuilding projections at scale.
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="Multi-Tenancy" icon="users" href="/configuration/multitenancy">
+    Isolate tenant data via separate databases, schemas, or row-level partitioning.
   </Card>
-</Columns>
+  <Card title="Schema Management" icon="wrench" href="/schema/migrations">
+    Automatic schema creation and migration — Marten manages your PostgreSQL objects.
+  </Card>
+  <Card title="Configuration & CLI" icon="terminal" href="/configuration/cli">
+    Command-line tooling for code generation, schema exports, and projection management.
+  </Card>
+</CardGroup>
 
-## Need inspiration?
+## Quick install
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Steps>
+  <Step title="Add the NuGet package">
+    ```bash
+    dotnet add package Marten
+    ```
+  </Step>
+  <Step title="Register Marten in your app">
+    ```csharp Program.cs
+    builder.Services.AddMarten(options =>
+    {
+        options.Connection(builder.Configuration.GetConnectionString("Marten")!);
+    })
+    .UseLightweightSessions();
+    ```
+  </Step>
+  <Step title="Store and query documents">
+    ```csharp
+    // Store a document
+    session.Store(new User { FirstName = "Alice", LastName = "Smith" });
+    await session.SaveChangesAsync();
+
+    // Query documents
+    var users = await session.Query<User>()
+        .Where(x => x.LastName == "Smith")
+        .ToListAsync();
+    ```
+  </Step>
+  <Step title="Start using event sourcing">
+    ```csharp
+    // Append events to a stream
+    var streamId = session.Events.StartStream<Order>(
+        new OrderPlaced(orderId, customerId),
+        new ItemAdded(productId, quantity)
+    ).Id;
+    await session.SaveChangesAsync();
+    ```
+  </Step>
+</Steps>
+
+<Note>
+  Marten requires PostgreSQL 12 or higher. Use the [Getting Started guide](/getting-started) for full setup instructions including Docker.
+</Note>
